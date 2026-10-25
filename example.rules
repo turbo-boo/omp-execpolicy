@@ -1,11 +1,8 @@
 # Example execution policy.
 #
-# Load with:
 #   cp example.rules ~/.omp/agent/rules/
-#   omp execpolicy check "git push --force"
 #
-# Rule files are searched in every config directory omp already knows about,
-# lowest priority first, so an existing ~/.codex/rules/*.rules works unchanged.
+# Then try it in omp with `/execpolicy explain git push --force`.
 #
 #   prefix_rule(pattern=[...], decision="allow"|"prompt"|"forbidden", justification=...)
 #   host_executable(name="git", paths=["/usr/bin/git"])
@@ -60,10 +57,8 @@ prefix_rule(
 
 # ── Everything else in a category: ask first ─────────────────────────────────
 #
-# Who answers a `prompt` is the plugin's `judge` setting — Codex's per-scope
-# `GuardianReviewMode`. With `judge = true` (the default) the model reviewer
-# answers and you are asked only when it cannot decide; with `judge = false`
-# every prompt comes to you.
+# With `judge = true` (the default) the model reviewer answers these; with
+# `judge = false` you do.
 
 prefix_rule(
     pattern = ["git", ["push", "commit"]],

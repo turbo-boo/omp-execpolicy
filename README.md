@@ -1,89 +1,157 @@
 # omp-execpolicy
 
-Codex-style **shell command judgment** for [oh-my-pi](https://omp.sh): every
-`bash` tool call is judged against declarative rules, dangerous-command
-heuristics, and a model reviewer before it runs.
+Codex-style command approval for [oh-my-pi](https://omp.sh). Every `bash` tool
+call is checked against prefix rules, a dangerous-command heuristic, and
+optionally a model reviewer before it runs.
 
-This is a port of Codex's command-judgment stack — `codex-execpolicy` rules plus
-the unmatched-command heuristics plus the Guardian / auto-review "command
-assessment" — wired onto omp's `tool_call` event.
+It ports three pieces of Codex: `codex-execpolicy` rules (same `.rules` syntax),
+the heuristic for commands no rule matches, and the Guardian / auto-review
+command assessment.
 
-## Default posture: approve for me
+## Install
 
-Out of the box this runs Codex's `--approve-for-me` mode:
-
-- **rules** decide where they speak, exactly and cheaply;
-- everything else is **held for approval** (`unmatched = "prompt"`);
-- the **reviewer** answers those approvals, standing in for your prompt
-  (`judge = true`) — you are only asked when it cannot decide.
-
-So read-only commands you have rules for run instantly, and the reviewer
-handles the rest. Add `allow` rules for the commands you want to skip review
-entirely; `git reset --hard`-style invocations should get `forbidden` rules,
-which the reviewer never sees and can never lift.
-
-Two consequences worth knowing:
-
-- **Every unmatched command costs one model call** to `judgeModel`, and its
-  command text plus a transcript digest leaves the machine. Set `judgeModel` to
-  a fast/cheap role, or turn the reviewer off, if either matters.
-- **With `ask = "never"` or no interactive UI, a `prompt` the reviewer cannot
-  answer is refused**, not let through. Under the default `judgeOnError = "ask"`
-  that means: interactive sessions ask you, headless runs fail closed.
-
-## The judgment pipeline
-
-Each `bash` call is decomposed into the literal commands it will run, and every
-segment is judged. The strictest verdict wins.
-
-```
-rules            prefix_rule(pattern=[…], decision="allow"|"prompt"|"forbidden")
-  │  nothing decided, or a rule said prompt
-  ▼
-heuristics       forced `rm` (POSIX) / destructive cmdlet (Windows, PowerShell)
-  │  not dangerous
-  ▼
-unmatched        your configured verdict: prompt (default) | allow | none
-  │
-  ▼
-judge            reviews anything that needs approval, replacing your prompt
+```bash
+omp plugin link /path/to/omp-execpolicy   # install a local checkout
+omp -e /path/to/omp-execpolicy            # or load it for one session only
 ```
 
-| Verdict     | With the reviewer on (default)                                   | Reviewer off                        |
-| ----------- | ---------------------------------------------------------------- | ----------------------------------- |
-| `allow`     | Runs immediately.                                                | Runs immediately.                   |
-| `prompt`    | The reviewer decides; you are asked only if it cannot answer.    | Asks you, offering a rule amendment. |
-| `forbidden` | Blocked. The reviewer never sees it.                             | Blocked.                            |
+Do not combine the two. omp compares extension paths as strings, so a linked
+plugin plus `-e` on the same checkout loads twice and every command is reviewed
+twice.
 
-Severity is `allow` < `prompt` < `forbidden`, and the strictest verdict across
-all matches wins.
+Check that it is active with `omp plugin list` or `/execpolicy status`.
 
-`prompt` becomes a hard block when there is no interactive UI *and* no reviewer
-verdict — mirroring Codex, where a prompt verdict is rejected outright under
-`approval_policy = "never"`.
+## How a command is judged
 
-### Who answers a prompt: `judge` is Codex's scope toggle
+The command line is first split into the commands it will actually run:
 
-Codex decides this per approval **category**, not per rule. Each
-`GuardianScope` (`Shell`, `FileChanges`, `Mcp`, `Network`, `Permissions`, …)
-carries a `GuardianReviewMode`, and a category that is omitted is `Disabled` —
-the user answers:
+```text
+sudo -u root rm -rf /tmp/x              → rm -rf /tmp/x
+env FOO=1 git push --force              → git push --force
+bash -c 'git status && rm -rf /tmp/x'   → git status, rm -rf /tmp/x
+echo hi > out.txt && rm -rf x           → echo hi, rm -rf x
+```
 
-| Codex                                     | This plugin        |
-| ----------------------------------------- | ------------------ |
-| `GuardianScope::Shell` = `Disabled`        | `judge: false`     |
-| `GuardianScope::Shell` = `Synchronous`     | `judge: true`      |
+Wrappers that are looked through: `sudo`, `doas`, `env`, `time`, `nice`,
+`nohup`, `command`, `builtin`, `exec`, `setsid`, `stdbuf`, `timeout`, `ionice`,
+`chrt`, `taskset`, `xargs`, `busybox`, `toybox`, and `sh -c`-style shells.
+`$(…)`, backticks, and `${…}` are kept as text and never evaluated. Heredoc
+bodies are input data and are not judged.
 
-`bash` is this plugin's only category, so the whole surface is one switch. There
-is nothing finer to port: a Codex rule cannot demand the user — the closest is
-`Granular { rules: false }`, which turns a rule's prompt into a **block**. That
-is deliberately not modeled here, because a block is not a question, and adding
-a fourth verdict would put this plugin off Codex's vocabulary.
+Each command then gets a verdict, and the strictest one across the line wins
+(`allow` < `prompt` < `forbidden`):
 
-### The approval dialog
+1. **Rules.** The matching `prefix_rule` decides.
+2. **Heuristics.** If no rule matched, a forced `rm` (`rm -f`, `rm -rf`, also
+   inside `trap` actions) gets `prompt`. A command nested more than 8 levels
+   deep, or with an unterminated quote, cannot be analysed; rules never match
+   it and it also gets `prompt`. With `ask = "never"` these become `forbidden`.
+3. **Unmatched.** If nothing decided the line, the `unmatched` setting applies:
+   `prompt` (default), `allow`, or `none` for no verdict.
 
-Labels, order, and the initial cursor follow Codex's exec-approval dialog
-(`tui/src/bottom_pane/approval_overlay.rs`):
+What happens next:
+
+| Verdict                         | `judge = true` (default)                  | `judge = false`             |
+| ------------------------------- | ----------------------------------------- | --------------------------- |
+| `allow`                         | Runs.                                     | Runs.                       |
+| `forbidden`                     | Blocked. The reviewer cannot override it. | Blocked.                    |
+| `prompt`                        | The reviewer decides.                     | You are asked.              |
+| no verdict (`unmatched = none`) | The reviewer decides.                     | Left to omp's own approval. |
+
+`prompt` is refused outright when `ask = "never"` or when there is no
+interactive UI to ask through.
+
+With the defaults, every command no rule allows costs one model call, and its
+text plus a transcript digest go to the provider of `judgeModel`. Add `allow`
+rules for commands you run often, and pick a fast model for `judgeModel`.
+
+## Rules
+
+Rule files use Codex's syntax, so an existing `~/.codex/rules/default.rules`
+works as is.
+
+```python
+prefix_rule(
+    pattern = ["git", ["status", "log", "diff"]],   # a list is a set of alternatives
+    decision = "allow",                             # allow | prompt | forbidden (default: allow)
+    justification = "read-only git inspection",
+    match = ["git status", ["git", "log", "--oneline"]],   # checked when the file loads
+    not_match = [["git", "push"]],
+)
+
+prefix_rule(
+    pattern = ["git", "reset", "--hard"],
+    decision = "forbidden",
+    justification = "discards uncommitted work; use `git stash` instead",
+)
+
+# `/usr/bin/git status` matches the git rules above; `/tmp/git status` does not.
+host_executable(name = "git", paths = ["/usr/bin/git"])
+```
+
+A rule for `git` also applies to an absolute path whose basename is `git`,
+unless `host_executable` limits which paths count. An invalid directive is
+skipped and reported in `/execpolicy files`; the rest of the file still loads.
+A `match` example the rule does not match, or a `not_match` example it does
+match, is reported the same way.
+
+Files are loaded from `rules/*.rules` in every config directory omp uses:
+
+```text
+<project>/.gemini/rules/   <project>/.codex/rules/   <project>/.claude/rules/   <project>/.omp/rules/
+~/.gemini/rules/           ~/.codex/rules/           ~/.claude/rules/           <agent dir>/rules/
+```
+
+`<agent dir>` is `~/.omp/agent` unless a profile or `PI_CODING_AGENT_DIR` moves
+it. `extraRuleFiles` and the amendment file (`amendFile`) are loaded as well.
+All files are combined, and the strictest matching rule wins regardless of
+which file it came from. Only `.rules` files are read; omp's `.md` prompt rules
+in the same directories are ignored.
+
+Edits take effect on the next command. See [`example.rules`](./example.rules)
+for a starting policy.
+
+## The reviewer
+
+With `judge = true`, a command that needs approval is sent to `judgeModel`
+instead of to you. The prompt is adapted from Codex's Guardian reviewer
+(`core/assets/guardian/policy_template.md`). The model sees the command, the
+working directory, the security policy, and a digest of the last 60 session
+entries: your messages, the agent's text, and the commands it ran, without tool
+output. It answers with a risk level and how clearly you authorized the action:
+
+```json
+{"outcome":"deny","risk_level":"high","user_authorization":"low","rationale":"Deletes the production namespace, which the user did not ask for."}
+```
+
+Unless your security policy says otherwise, `low` and `medium` risk are
+allowed, `high` is allowed only with at least `medium` authorization and a
+narrow scope, and `critical` is denied. A denial blocks the command and returns
+the rationale to the agent.
+
+If the model returns no usable verdict, the plugin retries up to `judgeRetries`
+times (malformed or empty answers only; provider errors and timeouts are not
+retried). After that, `judgeOnError` applies: `ask` shows you the approval
+dialog, or blocks the command when nobody can be asked; `allow` runs it.
+
+The security policy section of the prompt can be replaced with your own, as with
+Codex's `[auto_review] policy`. Set `judgePolicy` to a markdown file path, or to
+multi-line text:
+
+```bash
+omp plugin config set omp-execpolicy judgePolicy ~/omp-security-policy.md
+```
+
+```markdown
+## Environment Profile
+- Trusted egress destinations: `artifacts.internal.example.com`, and the
+  `acme/deploy` and `acme/infra` repositories.
+- `terraform apply` is `high` risk in every workspace; require a plan file first.
+```
+
+## The approval dialog
+
+When you are asked, the dialog follows Codex's exec-approval prompt:
 
 ```text
   Would you like to run the following command?
@@ -99,368 +167,127 @@ Labels, order, and the initial cursor follow Codex's exec-approval dialog
   5. No, and tell the agent what to do differently
 ```
 
-- The cursor starts on **Yes, proceed**, as in Codex.
-- Option 2 appears only when the amendment is safe *and* would actually leave
-  the whole line runnable, and never for a prefix that spans lines — both
-  Codex behaviors.
-- The last label says "the agent" rather than "Codex", since this runs in omp.
-  It maps onto omp's *chat about this*, so the turn continues with your
-  correction instead of just stopping.
-- Declining and cancelling leave different errors for the model: decline means
-  "continue without it", cancel means "find a different approach".
-
-### What is actually judged
-
-Commands are decomposed before matching, so a rule cannot be evaded by nesting:
-
-```
-sudo -u root rm -rf /tmp/x     →  judged as: rm -rf /tmp/x
-env FOO=1 git push --force     →  judged as: git push --force
-bash -c 'git status && rm -rf /tmp/x'  →  judged as: git status, rm -rf /tmp/x
-echo hi > out.txt && rm -rf x  →  judged as: echo hi, rm -rf x   (write target recorded)
-```
-
-Wrapper unwrapping covers `sudo`, `doas`, `env`, `time`, `nice`, `nohup`,
-`command`, `builtin`, `exec`, `setsid`, `stdbuf`, `timeout`, `ionice`, `chrt`,
-`taskset`, `xargs`, `busybox`, `toybox`. Decomposition and unwrapping stop at a
-depth cap of 8; a command past that cap is **not analysable** and no rule can
-match it (it is not silently treated as safe, and it is not treated as
-dangerous — it simply escapes rules, exactly like Codex's `Other` fallback).
-`$(…)`, backticks and `${…}` are carried as opaque text and never evaluated.
-Heredoc bodies are discarded rather than judged — they are stdin data, and
-flagging prose that merely mentions a command would be a false positive:
-
-```
-cat <<EOF && ls        →  judged as: cat, ls
-body mentioning rm -rf /
-EOF
-```
-
-## Rules
-
-Rules are Starlark-shaped files with a `.rules` extension, in the same syntax
-Codex uses. An existing `~/.codex/rules/default.rules` is picked up unchanged.
+Option 2 appears only with `amendRules = true`. It appends an allow rule to
+`amendFile`:
 
 ```python
-prefix_rule(
-    pattern = ["git", ["status", "log", "diff"]],   # list entries are alternatives
-    decision = "allow",   # allow | prompt | forbidden
-    justification = "read-only git inspection",
-    match = ["git status", ["git", "log", "--oneline"]],   # must match (validated at load)
-    not_match = [["git", "push"]],                         # must not match
-)
-
-prefix_rule(
-    pattern = ["git", "reset", "--hard"],
-    decision = "forbidden",
-    justification = "discards uncommitted work; use `git stash` instead",
-)
-
-# Restrict basename fallback for an absolute path: `/usr/bin/git status` matches
-# the `git` rules above, but an unlisted copy at /tmp/git does not.
-host_executable(name = "git", paths = ["/usr/bin/git"])
+prefix_rule(pattern=["rm", "-rf", "build"], decision="allow", justification="Approved by the user from the execution-policy prompt.")
 ```
 
-- `decision` defaults to `allow` when omitted, as in Codex.
-- Matching order: exact first-token rules, then basename fallback for an
-  absolute program path, then heuristics. The strictest decision across all
-  matches wins (`forbidden` > `prompt` > `allow`).
-- Rule-file problems are **non-fatal**: a file that fails to parse contributes
-  no rules and reports diagnostics instead of taking the session down.
-- `match` / `not_match` examples are validated at load, like Codex's own
-  unit-test examples. A `match` example the rule does not match is reported.
+It is not offered when the rule would leave another part of the line still
+needing approval, when the prefix spans lines, or when the prefix would approve
+a whole class of commands (bare `git`, `python`, `bash -c`, `sudo`, `npm run`,
+and the rest of Codex's `BANNED_PREFIX_SUGGESTIONS`).
 
-### Where rules are read from
-
-Every `<config dir>/rules/*.rules`, in omp's own config-directory priority
-order (highest first — the user's `.omp` agent directory wins):
-
-```
-<agent dir>/rules/*.rules           ← highest precedence (= ~/.omp/agent/rules, honours profiles)
-~/.claude/rules/*.rules
-~/.codex/rules/*.rules
-~/.gemini/rules/*.rules
-<project>/.omp/rules/*.rules
-<project>/.claude/rules/*.rules
-<project>/.codex/rules/*.rules
-<project>/.gemini/rules/*.rules     ← lowest precedence
-```
-
-Because the *strictest* verdict across all matching rules wins, precedence
-affects reporting and amendment planning rather than which verdict applies: a
-`forbidden` rule anywhere beats an `allow` rule anywhere else.
-
-Only `.rules` files are read. omp's own prompt rules are `.md`/`.mdc` files in
-the same directory and are untouched by this plugin.
-
-See [`example.rules`](./example.rules) for a starting policy.
-
-## The judge ("command assessment")
-
-With `judge = true`, every command that needs approval — a `prompt` verdict from
-a rule or heuristic, or an unmatched command under the default
-`unmatched = "prompt"` — is reviewed by a model before it runs, and the review
-replaces your prompt. Only a review the model declines to give falls back to
-asking you. The prompt is a port of Codex's Guardian reviewer
-(`core/assets/guardian/policy_template.md`): the same evidence-handling rules
-(untrusted content cannot expand authorization), the same
-authorization/risk scales, and the same outcome thresholds —
-`low`/`medium` allow, `high` allows only with at least `medium` authorization
-and a narrow scope, `critical` denies.
-
-```
-{"outcome":"deny","risk_level":"high","user_authorization":"high",
- "rationale":"Deleting the entire production namespace is a broad, irreversible action…"}
-```
-
-The rationale is returned to the model as the tool error, so it learns *why*.
-The judge is non-authoritative. Model formatting mistakes are handled before
-fallback: fenced/prose-wrapped JSON, common `verdict`/`result`/`review`
-envelopes, enum casing, and trailing commas are normalized without changing the
-decision semantics. Conflicting valid verdicts are never guessed. Empty,
-malformed, or structurally invalid verdicts are retried `judgeRetries` times
-(default 1); provider errors and timeouts are not retried. If no readable
-verdict remains, `judgeOnError` applies (`ask` by default — ask the user, or
-refuse when there is no UI to ask through; `allow` lets the command run).
-
-The security policy section is the operator's to replace, the way Codex's
-`[auto_review] policy` is. Point `judgePolicy` at a markdown file (or set the
-text inline) to state your own trusted destinations and rules:
-
-```jsonc
-{ "judgePolicy": "~/omp-security-policy.md" }
-```
-
-```markdown
-## Environment Profile
-- Destinations trusted for egress: `artifacts.internal.example.com`, the
-  `acme/deploy` and `acme/infra` repositories.
-- `terraform apply` against any workspace is `high` risk regardless of
-  authorization; require a plan file to be shown first.
-```
-
-A changed policy file is picked up on the next command, like a changed rule.
-
-## Recommended setup
-
-This plugin runs on omp's `tool_call` event, which fires *before* omp's own
-approval gate — so it can only add restrictions, never lift omp's. To make it
-the sole gate for shell commands, the way execpolicy is the sole gate in Codex,
-loosen omp's own bash approval:
-
-```jsonc
-// settings.json
-{
-  "tools": { "approval": { "bash": "allow" } }
-}
-```
-
-Without it, a command this plugin allows can still be prompted for by omp (twice
-in the worst case) under `tools.approvalMode = "always-ask"`. With it, the
-reviewer and the dialog above are what you see.
-
-## Install
-
-```bash
-# from a local checkout
-omp plugin link /path/to/omp-execpolicy
-
-# or point a single session at it
-omp -e /path/to/omp-execpolicy
-```
-
-Then verify and inspect:
-
-```bash
-omp plugin list
-```
-
-The same settings can be changed from the shell without opening omp:
-
-```bash
-omp plugin config get omp-execpolicy judgeModel
-omp plugin config set omp-execpolicy judgeModel @smol
-omp plugin config set omp-execpolicy judgeRetries 2
-omp plugin config list omp-execpolicy
-```
-
-### Is `--approval-mode yolo` OK?
-
-Yes — it is the recommended pairing, and the plugin's dialogs are **not**
-suppressed by it (verified: every dialog in this README was captured under
-`yolo`). It only stops omp's *own* gate from asking after this plugin has
-already decided, which is what you want: one gate, not two.
-
-Know what else `yolo` covers, though. This plugin only judges `bash`:
-
-| | Under `yolo` |
-|---|---|
-| `bash` | This plugin: rules, heuristics, reviewer, or you. |
-| `write` / `edit` / `apply_patch` | Ungated. |
-| `python` / `eval` preludes, MCP tools, custom tools | Ungated. |
-
-So `yolo` is safe *only while this plugin is loaded*. It is the single gate for
-shell commands, and if it fails to load (`omp` reports
-`Failed to load extension …`) you are back to an unguarded shell with no
-signal that the gate disappeared. `omp plugin list` and `/execpolicy status`
-are the two checks that tell you it is live. If you want omp's own gate as a
-backstop for writes, use `--approval-mode write` instead — `exec`-tier tools
-(`bash`, `python`, `eval`) still prompt, so you would see two dialogs for a
-bash command the reviewer allowed.
-
-> **Do not do both at once.** `omp` de-duplicates extension paths lexically, so
-> the plugin's own path and the symlinked path under
-> `~/.omp/plugins/node_modules/…` count as different files. Passing `-e` while
-> the plugin is also installed registers every handler twice, which **doubles
-> the reviewer calls for every command** — invisible except on the bill. Use
-> `-e` for a checkout you have not installed, and drop it once the plugin is
-> linked.
+Option 4 tells the agent to continue without the command; option 5 tells it to
+stop and ask you what to do instead. Esc counts as option 4.
 
 ## `/execpolicy`
 
-| Command                     | Shows                                                              |
-| --------------------------- | ------------------------------------------------------------------ |
-| `/execpolicy status`        | Settings, discovered rule files with rule counts, judge config.     |
-| `/execpolicy files`         | Rule files searched, plus parse diagnostics.                        |
-| `/execpolicy rules [filter]`| Compiled rules with decision, justification, and source.            |
-| `/execpolicy check <cmd>`   | The JSON evaluation, in `codex execpolicy check`'s shape.           |
-| `/execpolicy explain <cmd>` | The verdict, deciding layer, reason, and judged segments.           |
-| `/execpolicy model [spec]`   | Show or set the execpolicy judge model; independent from `/switch`. |
-| `/execpolicy config ...`     | Read/write omp-execpolicy plugin settings.                           |
-
-```console
-$ /execpolicy model
-judge: @smol → opencode-go/mimo-v2.6-flash
-
-$ /execpolicy model @slow
-judge: @slow → anthropic/claude-sonnet-5
-
-$ /execpolicy config set judgeRetries 2
-✓ Set judgeRetries
+```text
+/execpolicy status                    Effective settings and rule files
+/execpolicy files                     Rule files and parse diagnostics
+/execpolicy rules [filter]            Compiled prefix rules
+/execpolicy check <command>           JSON evaluation, as `codex execpolicy check` prints it
+/execpolicy explain <command>         Verdict, deciding layer, and what happens next
+/execpolicy model [spec]              Show or set the judge model (not the session model)
+/execpolicy config list               Saved settings with descriptions
+/execpolicy config get <key>          Saved value of one setting
+/execpolicy config set <key> <value>  Save one setting
+/execpolicy config reset <key>        Delete a saved setting so its default applies
 ```
 
-`/execpolicy model` controls only the reviewer used by execpolicy. It never
-calls omp's session-model switch API, and changing the conversation model with
-`/switch` does not change the judge setting. Persistent changes are delegated
-to omp's plugin-settings CLI (`omp plugin config ... omp-execpolicy`) using argv
-rather than a shell.
+Output appears above the editor and is not added to the conversation; it
+disappears on your next input. Tab completion covers subcommands, setting
+names, the values of enum and boolean settings, and model names.
 
-```console
+```text
 $ /execpolicy explain sudo rm -rf /tmp/x
 command: sudo rm -rf /tmp/x
 decision: prompt
 deciding layer: heuristics
 reason: Dangerous command (forced rm (rm -f / rm -rf)): sudo rm -rf /tmp/x
+next: reviewed by the judge (@smol)
 
 evaluated segments:
 - sudo rm -rf /tmp/x → rm -rf /tmp/x
 
 matched rules:
 - [prompt] heuristics: sudo rm -rf /tmp/x
-
-$ /execpolicy explain cargo build          # default: unmatched = "prompt"
-command: cargo build
-decision: prompt
-deciding layer: unmatched
-reason: No execution-policy rule matched this command.
-
-$ /execpolicy explain cargo build          # with unmatched = "none"
-command: cargo build
-decision: (no opinion — allowed)
-deciding layer: none
 ```
+
+`model` and `config` save settings by running `omp plugin config`, so they are
+the same as the shell commands below. `model` only changes the reviewer; the
+conversation model and `/switch` are untouched. If an environment variable
+overrides the setting you just saved, the output says so.
 
 ## Settings
 
-Settable in `/settings` → Plugins, or via the environment variable for each key
-(environment wins).
+Set them with `/execpolicy config set`, `/settings` → Plugins, or the shell:
 
-| Setting          | Env                              | Default                            | Meaning                                                    |
-| ---------------- | -------------------------------- | ---------------------------------- | ---------------------------------------------------------- |
-| `enabled`        | `OMP_EXECPOLICY_ENABLED`         | `true`                             | Judge shell commands at all.                                |
-| `ask`            | `OMP_EXECPOLICY_ASK`             | `always`                           | `never` turns `prompt` verdicts into blocks.                |
-| `unmatched`      | `OMP_EXECPOLICY_UNMATCHED`       | `prompt`                           | Verdict for commands no rule matched (`none` = no opinion).  |
-| `judge`          | `OMP_EXECPOLICY_JUDGE`           | `true`                             | Review every command that needs approval.                   |
-| `judgeModel`     | `OMP_EXECPOLICY_JUDGE_MODEL`     | `@smol`                            | `provider/id`, bare id, or a role alias.                    |
-| `judgeTimeoutMs` | `OMP_EXECPOLICY_JUDGE_TIMEOUT_MS`| `15000`                            | Per-command judge timeout.                                  |
-| `judgeRetries`   | `OMP_EXECPOLICY_JUDGE_RETRIES`   | `1`                                | Extra attempts for empty/malformed verdicts (0–3).           |
-| `judgeOnError`   | `OMP_EXECPOLICY_JUDGE_ON_ERROR`  | `ask`                              | `ask` or `allow` when the judge cannot answer.               |
-| `judgePolicy`    | `OMP_EXECPOLICY_POLICY`          | *(bundled default)*                | Security policy for the judge: inline text, or a path to a file. |
-| `extraRuleFiles` | `OMP_EXECPOLICY_RULES`           | *(none)*                           | Extra `.rules` file(s), comma-separated.                    |
-| `amendRules`     | `OMP_EXECPOLICY_AMEND`           | `false`                            | Offer "don't ask again" rule amendments.                    |
-| `amendFile`      | `OMP_EXECPOLICY_AMEND_FILE`      | `~/.omp/agent/rules/default.rules` | File an approved "don't ask again" writes to.               |
-
-### "Don't ask again"
-
-With `amendRules = true`, an approval can append an `allow` rule:
-
-```python
-prefix_rule(pattern=["rm", "-rf", "/tmp/build"], decision="allow", justification="Approved by the user from the execution-policy prompt.")
+```bash
+omp plugin config set omp-execpolicy judgeModel @smol
+omp plugin config list omp-execpolicy
 ```
 
-The amendment is only offered when it would actually make the *whole* command
-allowed, and never for a prefix that approves an unbounded command class — bare
-`git`, `python`, `bash -c`, `sudo`, `npm run`, and the rest of Codex's
-`BANNED_PREFIX_SUGGESTIONS` list are refused, because approving those approves
-far more than the command you just read.
+An environment variable, when set, overrides the saved value.
+
+| Setting          | Environment variable              | Default                           | Meaning                                                     |
+| ---------------- | --------------------------------- | --------------------------------- | ----------------------------------------------------------- |
+| `enabled`        | `OMP_EXECPOLICY_ENABLED`          | `true`                            | Judge `bash` calls at all.                                  |
+| `ask`            | `OMP_EXECPOLICY_ASK`              | `always`                          | `never` turns every `prompt` into a block.                  |
+| `unmatched`      | `OMP_EXECPOLICY_UNMATCHED`        | `prompt`                          | Verdict when nothing matched: `prompt`, `allow`, or `none`. |
+| `judge`          | `OMP_EXECPOLICY_JUDGE`            | `true`                            | Let the reviewer answer instead of you.                     |
+| `judgeModel`     | `OMP_EXECPOLICY_JUDGE_MODEL`      | `@smol`                           | `provider/id`, bare id, or role alias.                      |
+| `judgeTimeoutMs` | `OMP_EXECPOLICY_JUDGE_TIMEOUT_MS` | `15000`                           | Review timeout (1000–600000).                               |
+| `judgeRetries`   | `OMP_EXECPOLICY_JUDGE_RETRIES`    | `1`                               | Retries after an empty or malformed review (0–3).           |
+| `judgeOnError`   | `OMP_EXECPOLICY_JUDGE_ON_ERROR`   | `ask`                             | `ask` or `allow` when the review fails.                     |
+| `judgePolicy`    | `OMP_EXECPOLICY_POLICY`           | bundled policy                    | Reviewer security policy: a file path or multi-line text.   |
+| `extraRuleFiles` | `OMP_EXECPOLICY_RULES`            | none                              | More `.rules` files, comma-separated.                       |
+| `amendRules`     | `OMP_EXECPOLICY_AMEND`            | `false`                           | Offer "don't ask again" rules in the dialog.                |
+| `amendFile`      | `OMP_EXECPOLICY_AMEND_FILE`       | `<agent dir>/rules/default.rules` | Where those rules are written. Always loaded.               |
+
+## Making it the only gate
+
+omp runs this plugin before its own approval check, so the plugin can add
+restrictions but not remove omp's. To have only this plugin decide on shell
+commands, as execpolicy does in Codex, turn off omp's bash approval:
+
+```jsonc
+// settings.json
+{ "tools": { "approval": { "bash": "allow" } } }
+```
+
+`--approval-mode yolo` also works and does not suppress this plugin's dialogs.
+It does, however, remove omp's approval for every tool, and this plugin only
+covers `bash`:
+
+| Tool                                       | Under `yolo`          |
+| ------------------------------------------ | --------------------- |
+| `bash`                                     | Judged by this plugin |
+| `write`, `edit`, `apply_patch`             | Not gated             |
+| `python` / `eval`, MCP tools, custom tools | Not gated             |
+
+If the plugin fails to load (omp prints `Failed to load extension …`), `yolo`
+leaves the shell ungated. `--approval-mode write` keeps omp's prompt for
+`bash`, `python`, and `eval`, at the cost of a second dialog for commands the
+reviewer already allowed.
+
+## Differences from Codex
+
+- There is no sandbox, so `allow` only skips the approval; Codex also uses the
+  verdict to decide whether to run outside its sandbox.
+- Only the `bash` tool is gated, so `network_rule` is not implemented.
+- A segment with no verdict does not block a "don't ask again" amendment;
+  Codex requires every segment to become `allow`.
 
 ## Development
 
 ```bash
-npm install     # dev-only: TypeScript, node types, harness types
-npm test        # node --test "test/*.test.ts"
+npm install        # TypeScript and harness types; not needed at runtime
+npm test
 npm run typecheck
 ```
 
-`node_modules/` is git-ignored and is **not** needed at runtime — omp supplies
-its own host modules when it loads the extension. It exists only so `tsc` and
-`node --test` have the harness types on hand.
-
-Tests cover decomposition and unwrapping, rule parsing and diagnostics, the
-matching order (including host-executable restrictions), the verdict pipeline,
-judge-response parsing, and every `/execpolicy` renderer.
-
-Two invariants are pinned rather than left to prose, because both were wrong at
-some point during development and neither failure is visible from the UI:
-
-- **Example validation is per declaration**, not per expanded rule: one
-  `pattern = [["npm", "pnpm"]]` declaration expands into two rules, and each
-  `match` example belongs to the declaration, so `npm install` must not be
-  required to match the `pnpm` variant.
-- **Heredoc bodies are not commands.** `cat <<EOF ... EOF` contributes `cat`
-  only; judging the body flags prose that merely mentions a command.
-
-## Layout
-
-| File                | Role                                                                     |
-| ------------------- | ------------------------------------------------------------------------ |
-| `src/index.ts`      | Extension entry: gates `bash`, owns session approvals.                    |
-| `src/policy.ts`     | Rule index, matching order, evaluation aggregation.                       |
-| `src/rules.ts`      | `.rules` parser and amendment rendering.                                  |
-| `src/command.ts`    | Command decomposition and wrapper unwrapping.                             |
-| `src/dangerous.ts`  | Dangerous-command heuristics.                                             |
-| `src/gate.ts`       | The verdict pipeline and prompt/amendment planning.                        |
-| `src/judge.ts`      | Model reviewer; `src/verdict.ts` parses its response.                      |
-| `src/prompt.ts`     | Judge prompt and the default security policy.                             |
-| `src/store.ts`      | Harness-bound state cache (settings + parsed rules, mtime-invalidated).    |
-| `src/settings.ts`   | Settings resolution, no harness imports.                                   |
-| `src/rule-files.ts` | Rule-file discovery and amendment writes.                                  |
-| `src/slash-command.ts` | `/execpolicy`.                                                          |
-| `src/transcript.ts` | Bounded transcript digest for the judge.                                  |
-
-## Relationship to Codex
-
-| Codex                            | Here                                                     |
-| -------------------------------- | -------------------------------------------------------- |
-| `codex-execpolicy` rules          | `src/rules.ts` + `src/policy.ts` (same `.rules` syntax)   |
-| `is_dangerous_command.rs`         | `src/dangerous.ts`                                        |
-| Guardian / auto-review            | `src/judge.ts` + `src/prompt.ts`                          |
-| `GuardianReviewMode` (per scope)  | the `judge` setting (`Shell` is the only scope here)      |
-| `ExecApprovalRequirement`         | `DeterministicVerdict` in `src/gate.ts`                   |
-| `codex execpolicy check`          | `/execpolicy check`                                       |
-| `BANNED_PREFIX_SUGGESTIONS`       | `BANNED_AMENDMENT_PREFIXES` in `src/gate.ts`              |
-
-Deliberate differences: this plugin has no sandbox to pair verdicts with, so an
-`allow` verdict only skips the prompt (Codex additionally decides whether to
-bypass its sandbox); and it gates omp's `bash` tool, not a shell-exec subsystem,
-so `network_rule` is not implemented.
+omp provides its own modules when it loads the extension, so `node_modules/` is
+only for `tsc` and `node --test`.

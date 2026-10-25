@@ -8,9 +8,8 @@
  *               justification="read-only git", match=[...], not_match=[...])
  *   host_executable(name="git", paths=["/usr/bin/git"])
  *
- * Parsing is deliberately non-fatal, mirroring Codex's "Error parsing rules;
- * custom rules not applied" behavior: a bad rule file yields diagnostics and
- * contributes whatever rules parsed cleanly before the error.
+ * Errors never throw: an invalid directive is skipped and reported as a
+ * diagnostic, and the rest of the file still loads.
  */
 
 import { basenameOfProgram, isAbsoluteProgram, tokenizePiece } from "./command.ts";
