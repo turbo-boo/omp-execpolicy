@@ -83,7 +83,7 @@ export class Engine {
 	}
 
 	async #load(cwd: string): Promise<EngineState> {
-		const settings = resolveSettings(await this.#readSettings(cwd));
+		const settings = resolveSettings(await this.#readSettings(cwd), this.#options.agentDir);
 		const dirs = resolveRuleDirs(cwd, this.#options.agentDir);
 		const resolved = loadRuleFiles(settings, dirs, cwd);
 		const key = JSON.stringify([

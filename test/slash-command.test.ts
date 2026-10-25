@@ -15,7 +15,7 @@ prefix_rule(pattern = ["cp"], decision = "prompt")
 
 /** Build a state the way the engine would, without touching the harness. */
 function stateFor(content: string, overrides: Partial<PluginSettings> = {}): EngineState {
-	const settings = { ...resolveSettings({}), ...overrides };
+	const settings = { ...resolveSettings({}, "/home/user/.omp/agent"), ...overrides };
 	const files = content.length === 0 ? [] : [{ path: "/repo/.omp/rules/test.rules", content }];
 	const loaded = buildPolicy(files);
 	return {
@@ -200,7 +200,7 @@ describe("rule-file discovery", () => {
 	});
 
 	it("loads only .rules files and honours explicit extras", () => {
-		const settings = { ...resolveSettings({}), extraRuleFiles: ["/repo/extra.rules"] };
+		const settings = { ...resolveSettings({}, "/home/user/.omp/agent"), extraRuleFiles: ["/repo/extra.rules"] };
 		const resolved = loadRuleFiles(settings, ["/definitely/missing"], "/repo");
 		assert.deepEqual(resolved.searchedDirs, []);
 		assert.deepEqual(resolved.files.map(file => file.path), []);

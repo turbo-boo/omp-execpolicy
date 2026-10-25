@@ -71,8 +71,8 @@ function controlHarness(options: HarnessOptions = {}) {
 
 	const loadState = async () =>
 		({
-			settings: { ...resolveSettings({}), judgeModel },
-			resolved: { files: [], searchedDirs: [] },
+			settings: { ...resolveSettings({}, "/agent"), judgeModel },
+			resolved: { files: [], searchedDirs: [], unreadable: [] },
 			loaded: { policy: { ruleCount: 0 }, counts: {}, diagnostics: [] },
 			policy: { check: () => ({ segments: [], matchedRules: [] }) },
 			judgePolicy: undefined,

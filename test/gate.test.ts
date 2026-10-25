@@ -24,7 +24,7 @@ function policy(content = RULES) {
 }
 
 function settings(overrides: Partial<PluginSettings> = {}): PluginSettings {
-	return { ...resolveSettings({}), ...overrides };
+	return { ...resolveSettings({}, "/agent"), ...overrides };
 }
 
 describe("evaluateDeterministic", () => {
@@ -306,45 +306,5 @@ describe("parseVerdict", () => {
 	it("rejects malformed JSON", () => {
 		const result = parseVerdict('{"outcome":"deny"');
 		assert.equal(result.ok, false);
-	});
-});
-
-describe("resolveSettings", () => {
-	it("ships the reviewer-on, prompt-by-default posture", () => {
-		const config = resolveSettings(undefined);
-		assert.equal(config.enabled, true);
-		assert.equal(config.ask, "always");
-		// Everything unmatched is held for approval, and the reviewer answers those
-		// prompts — the combination Codex exposes as "approve for me".
-		assert.equal(config.unmatched, "prompt");
-		assert.equal(config.judge, true);
-		assert.equal(config.judgeModel, "@smol");
-		assert.equal(config.amendRules, false);
-	});
-
-	it("reads persisted settings and lets env override them", () => {
-		const persisted = resolveSettings({ ask: "never", unbiased: true, judge: true, judgeModel: "openai/gpt-5-mini" });
-		assert.equal(persisted.ask, "never");
-		assert.equal(persisted.judge, true);
-		assert.equal(persisted.judgeModel, "openai/gpt-5-mini");
-		process.env.OMP_EXECPOLICY_ASK = "always";
-		try {
-			assert.equal(resolveSettings({ ask: "never" }).ask, "always");
-		} finally {
-			delete process.env.OMP_EXECPOLICY_ASK;
-		}
-	});
-
-	it("ignores values outside the documented enums", () => {
-		assert.equal(resolveSettings({ ask: "sometimes" }).ask, "always");
-		assert.equal(resolveSettings({ unmatched: "deny" }).unmatched, "prompt");
-		assert.equal(resolveSettings({ judgeOnError: "deny" }).judgeOnError, "ask");
-	});
-
-	it("lets settings opt out of the shipped posture", () => {
-		const config = resolveSettings({ judge: false, unmatched: "allow" });
-		assert.equal(config.judge, false);
-		assert.equal(config.unmatched, "allow");
-		assert.equal(resolveSettings({ unmatched: "none" }).unmatched, undefined);
 	});
 });

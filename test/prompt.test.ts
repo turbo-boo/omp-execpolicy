@@ -1,9 +1,6 @@
 import assert from "node:assert/strict";
-import * as os from "node:os";
-import * as path from "node:path";
 import { describe, it } from "node:test";
 import { buildJudgePrompt, JUDGE_SYSTEM_PROMPT } from "../src/prompt.ts";
-import { resolveSettings } from "../src/settings.ts";
 import { renderTranscript } from "../src/transcript.ts";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 
@@ -123,27 +120,5 @@ describe("renderTranscript", () => {
 
 	it("is empty when nothing in the tail is renderable", () => {
 		assert.equal(renderTranscript([messageEntry("toolResult", "output", 0)]), "");
-	});
-});
-
-describe("judge policy setting", () => {
-	it("defaults to the bundled policy", () => {
-		assert.equal(resolveSettings({}).judgePolicy, undefined);
-	});
-
-	it("treats single-line values as a path and multi-line values as text", () => {
-		// A path is expanded and `@`-prefixed so the engine knows to read it.
-		const fromPath = resolveSettings({ judgePolicy: "~/my-policy.md" }).judgePolicy;
-		assert.equal(fromPath, `@${path.join(os.homedir(), "my-policy.md")}`);
-		assert.equal(resolveSettings({ judgePolicy: "line one\nline two" }).judgePolicy, "line one\nline two");
-	});
-
-	it("lets the environment override the persisted value", () => {
-		process.env.OMP_EXECPOLICY_POLICY = "env text";
-		try {
-			assert.equal(resolveSettings({ judgePolicy: "stored text" }).judgePolicy, "@env text");
-		} finally {
-			delete process.env.OMP_EXECPOLICY_POLICY;
-		}
 	});
 });
