@@ -1,20 +1,27 @@
 /**
- * `/execpolicy` — inspect and configure omp-execpolicy.
+ * `/execpolicy`: inspect the policy and change plugin settings.
  *
- * The command never changes omp's conversation model. Judge/model settings are
- * persisted through omp's plugin-config CLI so they stay independent from
- * `/switch`.
+ * Output goes to a widget above the editor, so it never enters the model's
+ * context; the next input clears it. Settings are written with
+ * `omp plugin config`, the same path as the CLI. The session model is never
+ * touched: `model` sets only the judge.
  */
 
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { evaluationToJson, type Evaluation } from "./policy.ts";
-import { describeRuleReason, evaluateDeterministic, heuristicsFor } from "./gate.ts";
+import { describeRuleReason, evaluateDeterministic, heuristicsFor, planGate } from "./gate.ts";
+import { evaluationToJson } from "./policy.ts";
 import { renderPattern } from "./rules.ts";
-import { SETTING_CHOICES, SETTING_KEYS, type SettingKey } from "./settings.ts";
+import {
+	envOverride,
+	PLUGIN_NAME,
+	SETTING_CHOICES,
+	SETTING_KEYS,
+	type PluginSettings,
+	type SettingKey,
+} from "./settings.ts";
 import type { EngineState, LoadState } from "./state.ts";
 
 const OUTPUT_WIDGET = "execpolicy-output";
-const PLUGIN_NAME = "omp-execpolicy";
 
 /** omp's built-in model roles; only those that resolve are offered. */
 const MODEL_ROLES = ["smol", "slow", "default", "plan", "commit", "tiny", "task", "vision", "advisor"];
@@ -26,138 +33,147 @@ interface Choice {
 	description?: string;
 }
 
-const SUBCOMMANDS: readonly Choice[] = [
-	{ label: "status", description: "Show execpolicy status" },
-	{ label: "model", description: "Show or set judge model" },
-	{ label: "config", description: "Read or write plugin settings" },
-	{ label: "rules", description: "List compiled rules" },
-	{ label: "files", description: "List rule files and diagnostics" },
-	{ label: "check", description: "Evaluate a command" },
-	{ label: "explain", description: "Explain a command verdict" },
-	{ label: "help", description: "Show command help" },
+interface Entry extends Choice {
+	usage: string;
+	description: string;
+}
+
+const SUBCOMMANDS: readonly Entry[] = [
+	{ label: "status", usage: "status", description: "Effective settings and rule files" },
+	{ label: "files", usage: "files", description: "Rule files and parse diagnostics" },
+	{ label: "rules", usage: "rules [filter]", description: "Compiled prefix rules" },
+	{ label: "check", usage: "check <command>", description: "JSON evaluation, as `codex execpolicy check` prints it" },
+	{ label: "explain", usage: "explain <command>", description: "Verdict, deciding layer, and what happens next" },
+	{ label: "model", usage: "model [spec]", description: "Show or set the judge model (not the session model)" },
+	{ label: "config", usage: "config <action> ...", description: "Read or write plugin settings" },
+	{ label: "help", usage: "help", description: "Show this help" },
 ];
 
-const CONFIG_ACTIONS: readonly Choice[] = [
-	{ label: "list", description: "List plugin settings" },
-	{ label: "get", description: "Read a setting" },
-	{ label: "set", description: "Persist a setting" },
-	{ label: "reset", description: "Restore a setting default" },
+const CONFIG_ACTIONS: readonly Entry[] = [
+	{ label: "list", usage: "config list", description: "Saved settings with descriptions" },
+	{ label: "get", usage: "config get <key>", description: "Saved value of one setting" },
+	{ label: "set", usage: "config set <key> <value>", description: "Save one setting" },
+	{ label: "reset", usage: "config reset <key>", description: "Delete a saved setting so its default applies" },
 ];
+
+const HELP = [
+	"Usage: /execpolicy <subcommand>",
+	"",
+	...[
+		...SUBCOMMANDS.filter(entry => entry.label !== "config" && entry.label !== "help"),
+		...CONFIG_ACTIONS,
+		...SUBCOMMANDS.filter(entry => entry.label === "help"),
+	].map(entry => `  ${entry.usage.padEnd(26)}${entry.description}`),
+].join("\n");
 
 function isSettingKey(key: string): key is SettingKey {
 	return (SETTING_KEYS as string[]).includes(key);
 }
 
-type RuntimeControls = {
-	exec?: (
-		command: string,
-		args: string[],
-		options?: { cwd?: string; timeout?: number },
-	) => Promise<{ stdout: string; stderr: string; code: number; killed: boolean }>;
-};
-
-const HELP = `Usage: /execpolicy [status|rules|files|check <command>|explain <command>|model [spec]|config <action> ...]
-
-  status                   Settings, rule files, and judge configuration.
-  files                    Discovered rule files and parse diagnostics.
-  rules [filter]           Compiled prefix rules.
-  check <command>          Print the JSON evaluation (Codex-compatible shape).
-  explain <command>        Human-readable verdict, deciding layer, and reason.
-  model [spec]             Show or set the execpolicy judge model. Does not change /switch.
-  config list              List omp-execpolicy plugin settings.
-  config get <key>         Read one omp-execpolicy setting.
-  config set <key> <value> Persist one omp-execpolicy setting.
-  config reset <key>       Delete one persisted setting so its default applies.`;
-
-function renderEvaluation(state: EngineState, command: string): Evaluation {
-	return state.policy.check(command, heuristicsFor(state.settings));
+/** Split off the first whitespace-delimited word. */
+function splitHead(input: string): [string, string] {
+	const match = /^\s*(\S*)\s*([\s\S]*)$/.exec(input);
+	return [match?.[1] ?? "", match?.[2]?.trim() ?? ""];
 }
 
-function formatStatus(state: EngineState): string {
-	const { settings, resolved, loaded } = state;
-	const lines = [
-		"# Execution policy",
-		`enabled: ${settings.enabled ? "yes" : "no"}`,
-		`rules loaded: ${loaded.policy.ruleCount}`,
-		`prompt policy: ${settings.ask === "never" ? "never prompt (prompt verdicts become blocks)" : "ask the user"}`,
-		`unmatched commands: ${settings.unmatched ?? "no opinion (allowed)"}`,
-		`judge: ${settings.judge ? "on" : "off"}`,
-		`judge model setting: ${settings.judgeModel}`,
-		`judge timeout: ${settings.judgeTimeoutMs}ms`,
-		`judge retries: ${settings.judgeRetries}`,
-		`judge on error: ${settings.judgeOnError}`,
-		`rule amendment: ${settings.amendRules ? settings.amendFile : "off"}`,
-		"",
-		"## Rule files (low → high precedence)",
-	];
-	if (resolved.files.length === 0) {
-		lines.push("(none found)");
-	} else {
-		for (const file of resolved.files) {
-			lines.push(`- ${file.path} (${loaded.counts[file.path] ?? 0} rules)`);
-		}
+function settingValue(settings: PluginSettings, key: SettingKey): string {
+	switch (key) {
+		case "unmatched":
+			return settings.unmatched ?? "none";
+		case "judgePolicy":
+			if (settings.judgePolicy === undefined) return "(bundled)";
+			return settings.judgePolicy.startsWith("@") ? settings.judgePolicy.slice(1) : "(inline text)";
+		case "extraRuleFiles":
+			return settings.extraRuleFiles.length === 0 ? "(none)" : settings.extraRuleFiles.join(", ");
+		default:
+			return String(settings[key]);
 	}
+}
+
+function resolvedModel(ctx: ExtensionContext, spec: string): string {
+	const model = ctx.models.resolve(spec);
+	return model === undefined ? "(unresolved)" : `${model.provider}/${model.id}`;
+}
+
+function formatStatus(state: EngineState, ctx: ExtensionContext): string {
+	const { settings, resolved, loaded } = state;
+	const lines = ["# Execution policy"];
+	for (const key of SETTING_KEYS) {
+		let value = settingValue(settings, key);
+		if (key === "judgeModel") value += ` → ${resolvedModel(ctx, settings.judgeModel)}`;
+		const env = envOverride(key);
+		lines.push(`${key}: ${value}${env === undefined ? "" : ` [${env}]`}`);
+	}
+	lines.push("", "## Rule files");
+	if (resolved.files.length === 0) lines.push("(none found)");
+	for (const file of resolved.files) lines.push(`- ${file.path} (${loaded.counts[file.path] ?? 0} rules)`);
 	for (const file of resolved.unreadable) lines.push(`- ${file.path} (unreadable: ${file.error})`);
-	const searched = resolved.searchedDirs.length === 0 ? "(none)" : resolved.searchedDirs.join(", ");
-	lines.push("", `searched: ${searched}`);
+	lines.push(`searched: ${resolved.searchedDirs.length === 0 ? "(none)" : resolved.searchedDirs.join(", ")}`);
 	return lines.join("\n");
 }
 
 function formatFiles(state: EngineState): string {
-	const lines = ["# Execution policy rule files", ""];
+	const lines = ["# Rule files (load order)"];
 	if (state.resolved.files.length === 0) lines.push("(none found)");
 	for (const file of state.resolved.files) lines.push(`- ${file.path}`);
 	for (const file of state.resolved.unreadable) lines.push(`- ${file.path} (unreadable: ${file.error})`);
-	if (state.loaded.diagnostics.length > 0) {
+	if (state.loaded.diagnostics.length === 0) {
+		lines.push("", "No parse diagnostics.");
+	} else {
 		lines.push("", "## Diagnostics");
 		for (const diagnostic of state.loaded.diagnostics) {
 			lines.push(`- ${diagnostic.file}:${diagnostic.line} [${diagnostic.severity}] ${diagnostic.message}`);
 		}
-	} else {
-		lines.push("", "No parse diagnostics.");
 	}
 	return lines.join("\n");
 }
 
-function formatRules(state: EngineState, filter: string | undefined): string {
-	const rules = state.policy.rules().filter(rule => {
-		if (filter === undefined || filter.trim().length === 0) return true;
-		const haystack = `${renderPattern(rule.pattern)} ${rule.justification ?? ""}`;
-		return haystack.toLowerCase().includes(filter.trim().toLowerCase());
-	});
+function formatRules(state: EngineState, filter: string): string {
+	const needle = filter.toLowerCase();
+	const rules = state.policy
+		.rules()
+		.filter(rule => `${renderPattern(rule.pattern)} ${rule.justification ?? ""}`.toLowerCase().includes(needle));
 	if (rules.length === 0) return "# No rules matched.";
-	const lines = ["# Prefix rules", ""];
+	const lines = ["# Prefix rules"];
 	for (const rule of rules) {
 		const justification = rule.justification === undefined ? "" : ` — ${rule.justification}`;
-		lines.push(`- [${rule.decision}] ${renderPattern(rule.pattern)}${justification}`);
-		lines.push(`  ${rule.file}:${rule.line}`);
+		lines.push(`- [${rule.decision}] ${renderPattern(rule.pattern)}${justification}`, `  ${rule.file}:${rule.line}`);
 	}
 	return lines.join("\n");
 }
 
 function formatCheck(state: EngineState, command: string): string {
-	const evaluation = renderEvaluation(state, command);
+	const evaluation = state.policy.check(command, heuristicsFor(state.settings));
 	return JSON.stringify(evaluationToJson(evaluation), null, 2);
 }
 
 function formatExplain(state: EngineState, command: string): string {
-	const { evaluation, verdict } = evaluateDeterministic(state.policy, command, state.settings);
+	const { settings } = state;
+	const { evaluation, verdict } = evaluateDeterministic(state.policy, command, settings);
+	const next = {
+		run: "runs without approval",
+		block: "blocked",
+		review: `reviewed by the judge (${settings.judgeModel})`,
+		ask: settings.ask === "never" ? "blocked (ask = never)" : "you are asked",
+		pass: "left to omp's own approval",
+	}[planGate(verdict, settings)];
 	const lines = [
 		`command: ${command}`,
-		`decision: ${verdict.decision ?? "(no opinion — allowed)"}`,
+		`decision: ${verdict.decision ?? "(none)"}`,
 		`deciding layer: ${verdict.source}`,
 	];
 	if (verdict.reason !== undefined) lines.push(`reason: ${verdict.reason}`);
-	const judged = evaluation.segments;
-	if (judged.length > 1 || judged.some(segment => segment.argv.join(" ") !== segment.text)) {
+	if (verdict.decision === "allow" && verdict.source === "rule") {
+		lines.push(`allow reason: ${describeRuleReason(evaluation, "allow")}`);
+	}
+	lines.push(`next: ${next}`);
+
+	const { segments } = evaluation;
+	if (segments.length > 1 || segments.some(segment => segment.unresolved || segment.argv.join(" ") !== segment.text)) {
 		lines.push("", "evaluated segments:");
-		for (const segment of judged) {
+		for (const segment of segments) {
 			const argv = segment.argv.join(" ");
-			const note = segment.unresolved
-				? " [not analysable: depth cap]"
-				: argv !== segment.text
-					? ` → ${argv}`
-					: "";
+			const note = segment.unresolved ? " [not analysable]" : argv === segment.text ? "" : ` → ${argv}`;
 			lines.push(`- ${segment.text}${note}`);
 		}
 	}
@@ -171,106 +187,75 @@ function formatExplain(state: EngineState, command: string): string {
 			);
 		}
 	}
-	if (verdict.decision === "allow" && verdict.source === "rule") {
-		lines.push("", `allow reason: ${describeRuleReason(evaluation, "allow")}`);
-	}
 	return lines.join("\n");
 }
 
-function splitHead(input: string): [string, string] {
-	const trimmed = input.trim();
-	if (trimmed.length === 0) return ["", ""];
-	const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(trimmed);
-	return [match?.[1] ?? "", match?.[2]?.trim() ?? ""];
-}
-
-function formatResolvedJudgeModel(ctx: ExtensionCommandContext, selector: string): string {
-	const model = ctx.models.resolve(selector);
-	return model === undefined ? "(unresolved)" : `${model.provider}/${model.id}`;
-}
-
+/** Run `omp plugin config <args>` without a shell. */
 async function runPluginConfig(
 	pi: ExtensionAPI,
-	ctx: ExtensionCommandContext,
+	ctx: ExtensionContext,
 	args: string[],
-): Promise<{ ok: true; output: string } | { ok: false; output: string }> {
-	const runtime = pi as unknown as RuntimeControls;
-	if (typeof runtime.exec !== "function") {
-		return { ok: false, output: "omp plugin config is not supported by this omp runtime" };
-	}
-	const result = await runtime.exec("omp", ["plugin", "config", ...args], { cwd: ctx.cwd, timeout: 30_000 });
+): Promise<{ ok: boolean; output: string }> {
+	const result = await pi.exec("omp", ["plugin", "config", ...args], { cwd: ctx.cwd, timeout: 30_000 });
 	const stdout = result.stdout.trim();
 	const stderr = result.stderr.trim();
 	if (result.code !== 0) {
-		return {
-			ok: false,
-			output: [`omp plugin config failed (exit ${result.code})`, stderr || stdout || "(no output)"].join("\n"),
-		};
+		return { ok: false, output: `omp plugin config failed (exit ${result.code})\n${stderr || stdout || "(no output)"}` };
 	}
 	return { ok: true, output: stdout || stderr || "ok" };
 }
 
-async function handleJudgeModel(
+function envNote(key: SettingKey): string {
+	const env = envOverride(key);
+	return env === undefined ? "" : `\nnote: ${env} is set and takes precedence over the saved value.`;
+}
+
+async function judgeModelCommand(
 	pi: ExtensionAPI,
-	ctx: ExtensionCommandContext,
+	ctx: ExtensionContext,
 	loadState: LoadState,
 	spec: string,
 ): Promise<string> {
-	if (spec.length === 0) {
-		const state = await loadState(ctx.cwd);
-		return `judge: ${state.settings.judgeModel} → ${formatResolvedJudgeModel(ctx, state.settings.judgeModel)}`;
+	if (spec.length > 0) {
+		if (ctx.models.resolve(spec) === undefined) return `judge model not found: ${spec}`;
+		const saved = await runPluginConfig(pi, ctx, ["set", PLUGIN_NAME, "judgeModel", spec]);
+		if (!saved.ok) return saved.output;
 	}
-
-	const requested = ctx.models.resolve(spec);
-	if (requested === undefined) return `judge model not found: ${spec}`;
-
-	const saved = await runPluginConfig(pi, ctx, ["set", PLUGIN_NAME, "judgeModel", spec]);
-	if (!saved.ok) return saved.output;
-
-	const state = await loadState(ctx.cwd);
-	const effective = state.settings.judgeModel;
-	const resolved = formatResolvedJudgeModel(ctx, effective);
-	return effective === spec
-		? `judge: ${effective} → ${resolved}`
-		: `judge: ${effective} → ${resolved} (saved: ${spec}, overridden)`;
+	const effective = (await loadState(ctx.cwd)).settings.judgeModel;
+	const line = `judge: ${effective} → ${resolvedModel(ctx, effective)}`;
+	if (spec.length === 0 || effective === spec) return line;
+	return `${line} (saved ${spec}, but ${envOverride("judgeModel") ?? "a project plugin override"} takes precedence)`;
 }
 
-async function handleConfig(pi: ExtensionAPI, ctx: ExtensionCommandContext, args: string): Promise<string> {
+async function configCommand(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	loadState: LoadState,
+	args: string,
+): Promise<string> {
 	const [action, rest] = splitHead(args);
-	let commandArgs: string[];
-
-	switch (action) {
-		case "list":
-			if (rest.length > 0 && rest !== "--json") return "Usage: /execpolicy config list [--json]";
-			commandArgs = ["list", PLUGIN_NAME, ...(rest === "--json" ? ["--json"] : [])];
-			break;
-		case "get": {
-			const [key, extra] = splitHead(rest);
-			if (key.length === 0 || (extra.length > 0 && extra !== "--json")) {
-				return "Usage: /execpolicy config get <key> [--json]";
-			}
-			commandArgs = ["get", PLUGIN_NAME, key, ...(extra === "--json" ? ["--json"] : [])];
-			break;
-		}
-		case "set": {
-			const [key, value] = splitHead(rest);
-			if (key.length === 0 || value.length === 0) return "Usage: /execpolicy config set <key> <value>";
-			commandArgs = ["set", PLUGIN_NAME, key, value];
-			break;
-		}
-		case "reset":
-		case "delete": {
-			const [key, extra] = splitHead(rest);
-			if (key.length === 0 || extra.length > 0) return "Usage: /execpolicy config reset <key>";
-			commandArgs = ["delete", PLUGIN_NAME, key];
-			break;
-		}
-		default:
-			return "Usage: /execpolicy config [list|get <key>|set <key> <value>|reset <key>]";
+	const usage = CONFIG_ACTIONS.find(entry => entry.label === action)?.usage;
+	if (usage === undefined) {
+		return `Usage: /execpolicy config <${CONFIG_ACTIONS.map(entry => entry.label).join("|")}> ...`;
+	}
+	if (action === "list") {
+		if (rest.length > 0) return `Usage: /execpolicy ${usage}`;
+		return (await runPluginConfig(pi, ctx, ["list", PLUGIN_NAME])).output;
 	}
 
-	const result = await runPluginConfig(pi, ctx, commandArgs);
-	return result.output;
+	const [key, value] = splitHead(rest);
+	const valueOk = action === "set" ? value.length > 0 : value.length === 0;
+	if (key.length === 0 || !valueOk) return `Usage: /execpolicy ${usage}`;
+	if (!isSettingKey(key)) return `Unknown setting "${key}". Settings: ${SETTING_KEYS.join(", ")}`;
+	// Same validation and override reporting as `/execpolicy model`.
+	if (action === "set" && key === "judgeModel") return judgeModelCommand(pi, ctx, loadState, value);
+
+	const cliArgs =
+		action === "set"
+			? ["set", PLUGIN_NAME, key, value]
+			: [action === "reset" ? "delete" : "get", PLUGIN_NAME, key];
+	const result = await runPluginConfig(pi, ctx, cliArgs);
+	return result.ok ? `${result.output}${envNote(key)}` : result.output;
 }
 
 function modelChoices(ctx: ExtensionContext): Choice[] {
@@ -354,61 +339,33 @@ export function registerExecpolicyCommand(pi: ExtensionAPI, loadState: LoadState
 		ctx.ui.setWidget(OUTPUT_WIDGET, undefined);
 	});
 
+	const run = async (args: string, ctx: ExtensionCommandContext): Promise<string> => {
+		const [subcommand, rest] = splitHead(args);
+		switch (subcommand || "status") {
+			case "status":
+				return formatStatus(await loadState(ctx.cwd), ctx);
+			case "files":
+				return formatFiles(await loadState(ctx.cwd));
+			case "rules":
+				return formatRules(await loadState(ctx.cwd), rest);
+			case "check":
+				return rest.length === 0 ? "Usage: /execpolicy check <command>" : formatCheck(await loadState(ctx.cwd), rest);
+			case "explain":
+				return rest.length === 0 ? "Usage: /execpolicy explain <command>" : formatExplain(await loadState(ctx.cwd), rest);
+			case "model":
+				return judgeModelCommand(pi, ctx, loadState, rest);
+			case "config":
+				return configCommand(pi, ctx, loadState, rest);
+			case "help":
+				return HELP;
+			default:
+				return `Unknown subcommand ${JSON.stringify(subcommand)}.\n\n${HELP}`;
+		}
+	};
+
 	pi.registerCommand("execpolicy", {
 		description: "Inspect and configure shell execution policy",
-		getArgumentCompletions: argumentPrefix => argumentCompletions(argumentPrefix, models),
-		handler: async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
-			const trimmed = args.trim();
-			const [subcommandRaw, rest] = splitHead(trimmed);
-			const subcommand = subcommandRaw || "status";
-			let output: string;
-
-			switch (subcommand) {
-				case "model":
-				case "judge-model":
-					output = await handleJudgeModel(pi, ctx, loadState, rest);
-					break;
-				case "config":
-					output = await handleConfig(pi, ctx, rest);
-					break;
-				case "status":
-				case "files":
-				case "rules":
-				case "check":
-				case "explain":
-				case "why":
-				case "help": {
-					const state = await loadState(ctx.cwd);
-					switch (subcommand) {
-						case "status":
-							output = formatStatus(state);
-							break;
-						case "files":
-							output = formatFiles(state);
-							break;
-						case "rules":
-							output = formatRules(state, rest.length === 0 ? undefined : rest);
-							break;
-						case "check":
-							output = rest.length === 0 ? HELP : formatCheck(state, rest);
-							break;
-						case "explain":
-						case "why":
-							output = rest.length === 0 ? HELP : formatExplain(state, rest);
-							break;
-						case "help":
-							output = HELP;
-							break;
-						default:
-							output = HELP;
-					}
-					break;
-				}
-				default:
-					output = `Unknown subcommand ${JSON.stringify(subcommand)}.\n\n${HELP}`;
-			}
-
-			showOutput(pi, ctx, output);
-		},
+		getArgumentCompletions: argumentText => argumentCompletions(argumentText, models),
+		handler: async (args, ctx) => showOutput(pi, ctx, await run(args, ctx)),
 	});
 }

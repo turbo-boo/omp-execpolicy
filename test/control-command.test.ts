@@ -5,10 +5,12 @@ import { registerExecpolicyCommand } from "../src/slash-command.ts";
 import { resolveSettings } from "../src/settings.ts";
 import type { EngineState } from "../src/state.ts";
 
+type Model = { provider: string; id: string; name?: string };
+
 interface HarnessOptions {
 	judgeModel?: string;
-	sessionModel?: { provider: string; id: string };
-	resolvedModels?: Record<string, { provider: string; id: string }>;
+	sessionModel?: Model;
+	resolvedModels?: Record<string, Model>;
 	execResult?: { stdout: string; stderr: string; code: number; killed: boolean };
 }
 
@@ -17,7 +19,6 @@ function controlHarness(options: HarnessOptions = {}) {
 	let getArgumentCompletions: ((prefix: string) => Array<{ value: string; label: string }> | null) | undefined;
 	const eventHandlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
 	let output = "";
-	let sendMessageCalls = 0;
 	let execCall: { command: string; args: string[]; cwd?: string } | undefined;
 	let judgeModel = options.judgeModel ?? "@smol";
 
@@ -27,54 +28,43 @@ function controlHarness(options: HarnessOptions = {}) {
 		},
 		registerCommand(
 			_name: string,
-			command: {
-				handler: typeof handler;
-				getArgumentCompletions?: typeof getArgumentCompletions;
-			},
+			command: { handler: typeof handler; getArgumentCompletions?: typeof getArgumentCompletions },
 		) {
 			handler = command.handler;
 			getArgumentCompletions = command.getArgumentCompletions;
 		},
-		sendMessage() {
-			sendMessageCalls++;
-		},
 		async exec(command: string, args: string[], execOptions?: { cwd?: string }) {
 			execCall = { command, args, cwd: execOptions?.cwd };
-			if (
-				command === "omp" &&
-				args[0] === "plugin" &&
-				args[1] === "config" &&
-				args[2] === "set" &&
-				args[3] === "omp-execpolicy" &&
-				args[4] === "judgeModel"
-			) {
+			if (args.slice(0, 5).join(" ") === "plugin config set omp-execpolicy judgeModel") {
 				judgeModel = args[5] ?? judgeModel;
 			}
 			return options.execResult ?? { stdout: "ok\n", stderr: "", code: 0, killed: false };
 		},
 	} as unknown as ExtensionAPI;
 
-	const available = [...new Map(Object.values(options.resolvedModels ?? {}).map(model => [`${model.provider}/${model.id}`, model])).values()];
-	const ctx = {
+	const resolvedModels = options.resolvedModels ?? {};
+	const available = [...new Map(Object.values(resolvedModels).map(model => [`${model.provider}/${model.id}`, model])).values()];
+	const session = {
 		cwd: "/repo",
-		model: options.sessionModel as any,
+		model: options.sessionModel,
 		models: {
-			list: () => available as any[],
-			resolve: (spec: string) => options.resolvedModels?.[spec] as any,
+			list: () => available,
+			resolve: (spec: string) => resolvedModels[spec],
 		},
 		ui: {
 			setWidget(_key: string, widget: string[] | undefined) {
 				output = widget === undefined ? "" : widget.join("\n");
 			},
 		},
-	} as unknown as ExtensionCommandContext;
+	};
+	const ctx = session as unknown as ExtensionCommandContext;
 
 	const loadState = async () =>
 		({
 			settings: { ...resolveSettings({}, "/agent"), judgeModel },
 			resolved: { files: [], searchedDirs: [], unreadable: [] },
-			loaded: { policy: { ruleCount: 0 }, counts: {}, diagnostics: [] },
-			policy: { check: () => ({ segments: [], matchedRules: [] }) },
+			loaded: { counts: {}, diagnostics: [] },
+			policy: {},
 			judgePolicy: undefined,
 		}) as unknown as EngineState;
 
@@ -83,8 +73,7 @@ function controlHarness(options: HarnessOptions = {}) {
 
 	return {
 		async run(args: string) {
-			if (handler === undefined) throw new Error("command not registered");
-			await handler(args, ctx);
+			await handler!(args, ctx);
 			return output;
 		},
 		complete(prefix: string) {
@@ -93,14 +82,11 @@ function controlHarness(options: HarnessOptions = {}) {
 		values(prefix: string) {
 			return getArgumentCompletions?.(prefix)?.map(item => item.value) ?? [];
 		},
-		setSessionModel(model: { provider: string; id: string }) {
-			(ctx as any).model = model;
+		setSessionModel(model: Model) {
+			session.model = model;
 		},
 		get execCall() {
 			return execCall;
-		},
-		get sendMessageCalls() {
-			return sendMessageCalls;
 		},
 	};
 }
@@ -114,19 +100,14 @@ describe("/execpolicy model", () => {
 		});
 		const before = await h.run("model");
 		assert.equal(before, "judge: @smol → opencode-go/mimo-judge");
-		assert.doesNotMatch(before, /claude-opus-session/);
 
 		h.setSessionModel({ provider: "openai", id: "gpt-session" });
 		assert.equal(await h.run("model"), before);
 	});
 
-	it("persists the judge model through omp plugin config without switching the session", async () => {
-		const h = controlHarness({
-			judgeModel: "@smol",
-			resolvedModels: { "@slow": { provider: "anthropic", id: "claude-judge" } },
-		});
-		const output = await h.run("model @slow");
-		assert.equal(output, "judge: @slow → anthropic/claude-judge");
+	it("persists the judge model through omp plugin config", async () => {
+		const h = controlHarness({ resolvedModels: { "@slow": { provider: "anthropic", id: "claude-judge" } } });
+		assert.equal(await h.run("model @slow"), "judge: @slow → anthropic/claude-judge");
 		assert.deepEqual(h.execCall, {
 			command: "omp",
 			args: ["plugin", "config", "set", "omp-execpolicy", "judgeModel", "@slow"],
@@ -141,13 +122,62 @@ describe("/execpolicy model", () => {
 	});
 });
 
-describe("/execpolicy local UI", () => {
-	it("renders command output without injecting a message into model context", async () => {
-		const h = controlHarness({
-			resolvedModels: { "@smol": { provider: "opencode-go", id: "mimo-judge" } },
+describe("/execpolicy config", () => {
+	it("delegates writes to omp plugin config without a shell", async () => {
+		const h = controlHarness({ execResult: { stdout: "✓ Set judgeRetries\n", stderr: "", code: 0, killed: false } });
+		assert.equal(await h.run("config set judgeRetries 2"), "✓ Set judgeRetries");
+		assert.deepEqual(h.execCall, {
+			command: "omp",
+			args: ["plugin", "config", "set", "omp-execpolicy", "judgeRetries", "2"],
+			cwd: "/repo",
 		});
-		assert.equal(await h.run("model"), "judge: @smol → opencode-go/mimo-judge");
-		assert.equal(h.sendMessageCalls, 0);
+	});
+
+	it("keeps the rest of the line as the value", async () => {
+		const h = controlHarness();
+		await h.run("config set judgePolicy ~/policies/team policy.md");
+		assert.deepEqual(h.execCall?.args.slice(4), ["judgePolicy", "~/policies/team policy.md"]);
+	});
+
+	it("maps reset to the plugin config delete command", async () => {
+		const h = controlHarness();
+		await h.run("config reset judgeRetries");
+		assert.deepEqual(h.execCall?.args, ["plugin", "config", "delete", "omp-execpolicy", "judgeRetries"]);
+	});
+
+	it("rejects an unknown key before writing anything", async () => {
+		const h = controlHarness();
+		assert.match(await h.run("config set judgemodel @slow"), /^Unknown setting "judgemodel"/);
+		assert.equal(h.execCall, undefined);
+	});
+
+	it("validates a judge model set through config like /execpolicy model", async () => {
+		const h = controlHarness();
+		assert.equal(await h.run("config set judgeModel missing/model"), "judge model not found: missing/model");
+		assert.equal(h.execCall, undefined);
+	});
+
+	it("warns when an environment variable overrides the saved value", async () => {
+		process.env.OMP_EXECPOLICY_JUDGE_RETRIES = "3";
+		try {
+			assert.match(await controlHarness().run("config set judgeRetries 2"), /OMP_EXECPOLICY_JUDGE_RETRIES is set/);
+		} finally {
+			delete process.env.OMP_EXECPOLICY_JUDGE_RETRIES;
+		}
+	});
+
+	it("surfaces plugin config failures", async () => {
+		const h = controlHarness({ execResult: { stdout: "", stderr: "Invalid value\n", code: 1, killed: false } });
+		const output = await h.run("config set ask sometimes");
+		assert.match(output, /exit 1/);
+		assert.match(output, /Invalid value/);
+	});
+
+	it("prints usage for a missing value or action", async () => {
+		const h = controlHarness();
+		assert.equal(await h.run("config set ask"), "Usage: /execpolicy config set <key> <value>");
+		assert.match(await h.run("config"), /^Usage: \/execpolicy config <list\|get\|set\|reset>/);
+		assert.equal(h.execCall, undefined);
 	});
 });
 
@@ -196,34 +226,5 @@ describe("/execpolicy autocomplete", () => {
 		assert.equal(h.complete("config set judgePolicy "), null);
 		assert.equal(h.complete("config list x"), null);
 		assert.equal(h.complete("zz"), null);
-	});
-});
-
-describe("/execpolicy config", () => {
-	it("delegates persistent writes to omp plugin config without a shell", async () => {
-		const h = controlHarness({ execResult: { stdout: "set\n", stderr: "", code: 0, killed: false } });
-		assert.equal(await h.run("config set judgeRetries 2"), "set");
-		assert.deepEqual(h.execCall, {
-			command: "omp",
-			args: ["plugin", "config", "set", "omp-execpolicy", "judgeRetries", "2"],
-			cwd: "/repo",
-		});
-	});
-
-	it("maps reset to the plugin config delete command", async () => {
-		const h = controlHarness();
-		await h.run("config reset judgeRetries");
-		assert.deepEqual(h.execCall, {
-			command: "omp",
-			args: ["plugin", "config", "delete", "omp-execpolicy", "judgeRetries"],
-			cwd: "/repo",
-		});
-	});
-
-	it("surfaces plugin config failures", async () => {
-		const h = controlHarness({ execResult: { stdout: "", stderr: "Unknown setting: nope\n", code: 1, killed: false } });
-		const output = await h.run("config get nope");
-		assert.match(output, /exit 1/);
-		assert.match(output, /Unknown setting: nope/);
 	});
 });

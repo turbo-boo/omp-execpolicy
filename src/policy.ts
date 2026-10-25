@@ -116,12 +116,6 @@ export class Policy {
 		return new Policy(rulesByProgram, hostExecutables);
 	}
 
-	get ruleCount(): number {
-		let count = 0;
-		for (const rules of this.#rulesByProgram.values()) count += rules.length;
-		return count;
-	}
-
 	/** Every registered rule, grouped by program name. */
 	rules(): PrefixRuleSpec[] {
 		const all: PrefixRuleSpec[] = [];
