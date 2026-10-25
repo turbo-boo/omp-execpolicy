@@ -26,7 +26,7 @@ prefix_rule(
 `;
 
 function load(...files: { path: string; content: string }[]) {
-	return buildPolicy({ files });
+	return buildPolicy(files);
 }
 
 describe("parseRuleFile", () => {

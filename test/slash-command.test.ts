@@ -17,7 +17,7 @@ prefix_rule(pattern = ["cp"], decision = "prompt")
 function stateFor(content: string, overrides: Partial<PluginSettings> = {}): EngineState {
 	const settings = { ...resolveSettings({}), ...overrides };
 	const files = content.length === 0 ? [] : [{ path: "/repo/.omp/rules/test.rules", content }];
-	const loaded = buildPolicy({ files });
+	const loaded = buildPolicy(files);
 	return {
 		settings,
 		resolved: { files, searchedDirs: ["/repo/.omp/rules"] },
@@ -209,7 +209,7 @@ describe("rule-file discovery", () => {
 
 describe("policy emptiness", () => {
 	it("has no opinion with no rules", () => {
-		const policy: Policy = buildPolicy({ files: [] }).policy;
+		const policy: Policy = buildPolicy([]).policy;
 		assert.equal(policy.check("anything at all").decision, undefined);
 	});
 });

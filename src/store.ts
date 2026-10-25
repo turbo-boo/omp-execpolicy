@@ -93,7 +93,7 @@ export class Engine {
 			policyStatKey(settings.judgePolicy),
 		]);
 		if (this.#state !== undefined && this.#key === key) return this.#state;
-		const loaded = buildPolicy({ files: resolved.files });
+		const loaded = buildPolicy(resolved.files);
 		const judgePolicy = readPolicy(settings.judgePolicy);
 		const state: EngineState = { settings, resolved, loaded, policy: loaded.policy, judgePolicy };
 		this.#key = key;

@@ -16,12 +16,11 @@ import {
 	type CommandAnalysis,
 	type CommandSegment,
 } from "./command.ts";
-import { DECISION_RANK, strictestDecision, type Decision } from "./decision.ts";
+import { strictestDecision, type Decision } from "./decision.ts";
 import {
 	parseRuleFile,
 	renderPattern,
 	type Diagnostic,
-	type HostExecutableSpec,
 	type ParsedRuleFile,
 	type PatternToken,
 	type PrefixRuleSpec,
@@ -63,7 +62,6 @@ export interface Evaluation {
 export interface LoadedPolicy {
 	policy: Policy;
 	diagnostics: Diagnostic[];
-	files: string[];
 	/** Rules contributed by each file, keyed by path. */
 	counts: Record<string, number>;
 }
@@ -126,36 +124,17 @@ export class Policy {
 		return new Policy(rulesByProgram, hostExecutables);
 	}
 
-	/** Merge `overlay` on top of this policy; later rules are appended, never replace. */
-	mergeOverlay(overlay: ParsedRuleFile[]): Policy {
-		const merged = Policy.fromRuleFiles(overlay);
-		const rulesByProgram = new Map(this.#rulesByProgram);
-		for (const [program, rules] of merged.#rulesByProgram) {
-			const existing = rulesByProgram.get(program);
-			rulesByProgram.set(program, existing === undefined ? [...rules] : [...existing, ...rules]);
-		}
-		const hostExecutables = new Map(this.#hostExecutables);
-		for (const [name, paths] of merged.#hostExecutables) {
-			if (paths.length > 0) hostExecutables.set(name, paths);
-		}
-		return new Policy(rulesByProgram, hostExecutables);
-	}
-
 	get ruleCount(): number {
 		let count = 0;
 		for (const rules of this.#rulesByProgram.values()) count += rules.length;
 		return count;
 	}
 
-	/** Every rule currently registered, in registration order. */
+	/** Every registered rule, grouped by program name. */
 	rules(): PrefixRuleSpec[] {
 		const all: PrefixRuleSpec[] = [];
 		for (const rules of this.#rulesByProgram.values()) all.push(...rules);
 		return all;
-	}
-
-	hostExecutable(name: string): string[] | undefined {
-		return this.#hostExecutables.get(name);
 	}
 
 	/**
@@ -265,35 +244,19 @@ export class Policy {
 	}
 }
 
-export interface PolicyLoadOptions {
-	/** Rule files in low→high precedence order; later files add rules. */
-	files: { path: string; content: string }[];
-	/** Managed overlay parsed from `requirements.toml`-style prefix rules. */
-	overlay?: { path: string; content: string }[];
-}
-
-export function buildPolicy(options: PolicyLoadOptions): LoadedPolicy {
+/** Parse and compile rule files, given in load order. */
+export function buildPolicy(files: readonly { path: string; content: string }[]): LoadedPolicy {
 	const diagnostics: Diagnostic[] = [];
 	const parsed: ParsedRuleFile[] = [];
-	for (const file of options.files) {
+	for (const file of files) {
 		const result = parseRuleFile(file.content, file.path);
 		diagnostics.push(...result.diagnostics);
 		parsed.push(result);
 	}
-	let policy = Policy.fromRuleFiles(parsed);
-	if (options.overlay !== undefined) {
-		const overlayFiles: ParsedRuleFile[] = [];
-		for (const file of options.overlay) {
-			const result = parseRuleFile(file.content, file.path);
-			diagnostics.push(...result.diagnostics);
-			overlayFiles.push(result);
-		}
-		policy = policy.mergeOverlay(overlayFiles);
-	}
 	validateExamples(parsed, diagnostics);
 	const counts: Record<string, number> = {};
 	for (const file of parsed) counts[file.file] = file.rules.length;
-	return { policy, diagnostics, files: options.files.map(file => file.path), counts };
+	return { policy: Policy.fromRuleFiles(parsed), diagnostics, counts };
 }
 
 /**
@@ -355,6 +318,3 @@ export function evaluationToJson(evaluation: Evaluation): Record<string, unknown
 	if (evaluation.decision !== undefined) payload.decision = evaluation.decision;
 	return payload;
 }
-
-export { DECISION_RANK };
-export type { Diagnostic, HostExecutableSpec, PrefixRuleSpec, PatternToken };

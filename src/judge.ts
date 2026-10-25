@@ -1,29 +1,14 @@
 /**
- * Model judge.
+ * Model reviewer ("command assessment"), after Codex's Guardian reviewer.
  *
- * The deterministic engine in `policy.ts` answers "does a rule decide this?".
- * When no rule decides it and the operator enabled the judge, this module asks
- * a cheap model the question Codex's Guardian reviewer is asked: is this
- * command risky, and did the user authorize it?
- *
- * The judge is deliberately non-authoritative: a provider error, timeout, or
- * unreadable response returns `{ ok: false }` and the caller decides what to do
- * (by default, ask the user). Nothing here blocks a tool call by itself.
+ * Asks one model whether the command is risky and whether the user authorized
+ * it. Provider errors, timeouts, and unreadable answers come back as
+ * `{ ok: false }`; the caller decides what that means.
  */
 
 import type { Api, ApiKey, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { JUDGE_SYSTEM_PROMPT, buildJudgePrompt } from "./prompt.ts";
 import { parseVerdict, type JudgeErrorKind, type JudgeResult } from "./verdict.ts";
-
-export type {
-	JudgeErrorKind,
-	JudgeOutcome,
-	JudgeResult,
-	JudgeRiskLevel,
-	JudgeUserAuthorization,
-	JudgeVerdict,
-} from "./verdict.ts";
-export { parseVerdict };
 
 export interface JudgeRequest {
 	command: string;

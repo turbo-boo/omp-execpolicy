@@ -20,7 +20,7 @@ prefix_rule(pattern = ["cp"], decision = "prompt", justification = "may overwrit
 `;
 
 function policy(content = RULES) {
-	return buildPolicy({ files: [{ path: "test.rules", content }] }).policy;
+	return buildPolicy([{ path: "test.rules", content }]).policy;
 }
 
 function settings(overrides: Partial<PluginSettings> = {}): PluginSettings {
@@ -184,7 +184,7 @@ describe("formatPrompt", () => {
 
 describe("planAmendment", () => {
 	it("proposes the full argv of a dangerous command", () => {
-		const loaded = buildPolicy({ files: [{ path: "test.rules", content: "" }] });
+		const loaded = buildPolicy([{ path: "test.rules", content: "" }]);
 		const config = settings();
 		const { evaluation, verdict } = evaluateDeterministic(loaded.policy, "rm -rf /tmp/abc", config);
 		assert.equal(verdict.decision, "prompt");
@@ -193,7 +193,7 @@ describe("planAmendment", () => {
 	});
 
 	it("proposes the argv of an unmatched command the policy prompts for", () => {
-		const loaded = buildPolicy({ files: [{ path: "test.rules", content: "" }] });
+		const loaded = buildPolicy([{ path: "test.rules", content: "" }]);
 		const config = settings({ unmatched: "prompt" });
 		const { evaluation, verdict } = evaluateDeterministic(loaded.policy, "cargo publish --token abc", config);
 		assert.equal(verdict.source, "unmatched");
@@ -222,7 +222,7 @@ describe("planAmendment", () => {
 	});
 
 	it("proposes a prefix that covers every segment of the line", () => {
-		const loaded = buildPolicy({ files: [{ path: "test.rules", content: "" }] });
+		const loaded = buildPolicy([{ path: "test.rules", content: "" }]);
 		const config = settings({ unmatched: "prompt" });
 		const command = "npm ci && npm ci";
 		const { evaluation, verdict } = evaluateDeterministic(loaded.policy, command, config);
@@ -232,7 +232,7 @@ describe("planAmendment", () => {
 	it("proposes nothing when the prefix itself spans lines", () => {
 		// The approval label and the rendered rule line both break on a newline,
 		// so Codex refuses the amendment; a token carrying one is the trigger.
-		const loaded = buildPolicy({ files: [{ path: "test.rules", content: "" }] });
+		const loaded = buildPolicy([{ path: "test.rules", content: "" }]);
 		const config = settings({ unmatched: "prompt" });
 		const command = 'git commit -m "subject\n\nbody"';
 		const { evaluation, verdict } = evaluateDeterministic(loaded.policy, command, config);
@@ -241,7 +241,7 @@ describe("planAmendment", () => {
 	});
 
 	it("proposes nothing for a prefix that would approve an unbounded command class", () => {
-		const loaded = buildPolicy({ files: [{ path: "test.rules", content: "" }] });
+		const loaded = buildPolicy([{ path: "test.rules", content: "" }]);
 		const config = settings({ unmatched: "prompt" });
 		const { evaluation, verdict } = evaluateDeterministic(loaded.policy, "git", config);
 		assert.equal(verdict.decision, "prompt");
