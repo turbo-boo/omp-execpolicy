@@ -2,7 +2,7 @@
 	"name": "omp-execpolicy",
 	"version": "1.0.0",
 	"private": true,
-	"description": "Codex-style shell command judgment for oh-my-pi: prefix rules, dangerous-command heuristics, and an optional model judge gating every bash call",
+	"description": "Codex-style approval for oh-my-pi bash calls: prefix rules, a dangerous-command heuristic, and a model reviewer",
 	"homepage": "https://omp.sh",
 	"type": "module",
 	"scripts": {
@@ -16,7 +16,7 @@
 		"settings": {
 			"enabled": {
 				"type": "boolean",
-				"description": "Judge shell commands at all. Disabled = the extension loads but never intervenes.",
+				"description": "Judge bash calls at all. When false the plugin stays loaded but never intervenes.",
 				"default": true,
 				"env": "OMP_EXECPOLICY_ENABLED"
 			},
@@ -26,7 +26,7 @@
 					"always",
 					"never"
 				],
-				"description": "'never' rejects prompt verdicts outright instead of asking (Codex approval_policy=never).",
+				"description": "'never' blocks every prompt verdict instead of asking.",
 				"default": "always",
 				"env": "OMP_EXECPOLICY_ASK"
 			},
@@ -37,25 +37,25 @@
 					"prompt",
 					"none"
 				],
-				"description": "Verdict for commands no rule matched. 'prompt' holds every unmatched command for approval (the reviewer decides when judge is on). 'none' leaves it to the harness.",
+				"description": "Verdict for commands no rule matched. 'none' gives no verdict: the reviewer decides when judge is on, omp's own approval when it is off.",
 				"default": "prompt",
 				"env": "OMP_EXECPOLICY_UNMATCHED"
 			},
 			"judge": {
 				"type": "boolean",
-				"description": "Ask a model to review every command that needs approval, standing in for the user prompt (Codex auto-review). Off = you answer each prompt yourself.",
+				"description": "Let a model review commands that need approval instead of asking you.",
 				"default": true,
 				"env": "OMP_EXECPOLICY_JUDGE"
 			},
 			"judgeModel": {
 				"type": "string",
-				"description": "Model for the judge: provider/id, bare id, or a role alias such as @smol.",
+				"description": "Reviewer model: provider/id, bare id, or a role alias such as @smol.",
 				"default": "@smol",
 				"env": "OMP_EXECPOLICY_JUDGE_MODEL"
 			},
 			"judgeTimeoutMs": {
 				"type": "number",
-				"description": "Per-command judge timeout in milliseconds.",
+				"description": "Review timeout in milliseconds.",
 				"default": 15000,
 				"min": 1000,
 				"max": 600000,
@@ -63,7 +63,7 @@
 			},
 			"judgeRetries": {
 				"type": "number",
-				"description": "Extra attempts after an empty or malformed judge response. Provider errors and timeouts are not retried.",
+				"description": "Retries after an empty or malformed review. Provider errors and timeouts are not retried.",
 				"default": 1,
 				"min": 0,
 				"max": 3,
@@ -75,31 +75,31 @@
 					"ask",
 					"allow"
 				],
-				"description": "When the judge cannot produce a verdict: ask the user, or let the command run.",
+				"description": "When the review fails: ask the user, or let the command run.",
 				"default": "ask",
 				"env": "OMP_EXECPOLICY_JUDGE_ON_ERROR"
 			},
 			"judgePolicy": {
 				"type": "string",
-				"description": "Security policy for the judge: inline text, or a path to a markdown file.",
+				"description": "Reviewer security policy: a path to a markdown file, or multi-line policy text.",
 				"default": "",
 				"env": "OMP_EXECPOLICY_POLICY"
 			},
 			"extraRuleFiles": {
 				"type": "string",
-				"description": "Extra *.rules file to load, or a comma-separated list of them.",
+				"description": "Extra .rules files to load, comma-separated.",
 				"default": "",
 				"env": "OMP_EXECPOLICY_RULES"
 			},
 			"amendRules": {
 				"type": "boolean",
-				"description": "Offer \"don't ask again\" approvals that append an allow rule to the amendment file.",
+				"description": "Offer \"don't ask again\" approvals that append an allow rule to amendFile.",
 				"default": false,
 				"env": "OMP_EXECPOLICY_AMEND"
 			},
 			"amendFile": {
 				"type": "string",
-				"description": "Rule file amended when the user approves a command with \"don't ask again\".",
+				"description": "File \"don't ask again\" rules are appended to; always loaded. Default: rules/default.rules in omp's agent directory.",
 				"default": "~/.omp/agent/rules/default.rules",
 				"env": "OMP_EXECPOLICY_AMEND_FILE"
 			}
