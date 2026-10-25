@@ -99,6 +99,7 @@ function formatStatus(state: EngineState): string {
 			lines.push(`- ${file.path} (${loaded.counts[file.path] ?? 0} rules)`);
 		}
 	}
+	for (const file of resolved.unreadable) lines.push(`- ${file.path} (unreadable: ${file.error})`);
 	const searched = resolved.searchedDirs.length === 0 ? "(none)" : resolved.searchedDirs.join(", ");
 	lines.push("", `searched: ${searched}`);
 	return lines.join("\n");
@@ -108,6 +109,7 @@ function formatFiles(state: EngineState): string {
 	const lines = ["# Execution policy rule files", ""];
 	if (state.resolved.files.length === 0) lines.push("(none found)");
 	for (const file of state.resolved.files) lines.push(`- ${file.path}`);
+	for (const file of state.resolved.unreadable) lines.push(`- ${file.path} (unreadable: ${file.error})`);
 	if (state.loaded.diagnostics.length > 0) {
 		lines.push("", "## Diagnostics");
 		for (const diagnostic of state.loaded.diagnostics) {

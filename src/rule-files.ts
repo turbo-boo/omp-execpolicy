@@ -1,19 +1,13 @@
 /**
  * Rule-file discovery and amendment.
  *
- * Rule files are read from the same config-directory layout omp searches for
- * its own resources — `<config dir>/rules/*.rules` — so an existing Codex
- * `~/.codex/rules/*.rules` works with no setup, and a project-local
- * `.omp/rules/*.rules` is picked up from the working directory.
+ * Rules live in `<config dir>/rules/*.rules`, the same layout omp searches for
+ * its own resources, so an existing `~/.codex/rules/*.rules` works unchanged.
+ * omp's prompt rules in those directories are `.md`/`.mdc` files and are not
+ * read here.
  *
- * The `.rules` extension deliberately differs from the `.md`/`.mdc` files omp
- * loads into the system prompt: the two live side by side in the same directory
- * without either reading the other.
- *
- * Directory resolution is done here with node builtins rather than through the
- * harness's config helper, because a plugin cannot import the harness's
- * `.../config` subpath at runtime. That also keeps this module dependency-free
- * and unit-testable.
+ * Directories are resolved with node builtins because a plugin cannot import
+ * the harness's config helpers at runtime.
  */
 
 import * as fs from "node:fs";
@@ -26,43 +20,40 @@ export interface RuleFile {
 	content: string;
 }
 
-export interface ResolvedRuleFiles {
-	/** Rule files in low→high precedence order (later files add rules). */
-	files: RuleFile[];
-	/** Directories that were searched, for diagnostics. */
+export interface RuleFileList {
+	/** Paths in load order: discovered files, then `extraRuleFiles`, then the amendment file. */
+	paths: string[];
+	/** Rule directories that exist. */
 	searchedDirs: string[];
 }
 
-/** Config-dir names omp scans, highest priority first — mirrors its own list. */
-const CONFIG_DIR_NAMES: readonly { dir: string; user: boolean }[] = [
-	{ dir: ".omp", user: true },
-	{ dir: ".claude", user: true },
-	{ dir: ".codex", user: true },
-	{ dir: ".gemini", user: true },
-];
+export interface ResolvedRuleFiles {
+	files: RuleFile[];
+	searchedDirs: string[];
+	/** Explicitly configured rule files that could not be read. */
+	unreadable: { path: string; error: string }[];
+}
+
+/** Config directory names in omp's priority order, highest first. */
+const CONFIG_DIR_NAMES = [".omp", ".claude", ".codex", ".gemini"] as const;
 
 /**
- * Rule directories for `cwd`, lowest precedence first.
- *
- * User-level directories come before project-level ones, and the project
- * `.omp` directory wins overall, so a repo can tighten (or relax) what the
- * user-level rules say. `agentDir` is the harness's own agent directory
- * (`getAgentDir()`), which already honors `PI_CODING_AGENT_DIR` and profiles.
+ * Rule directories for `cwd`, in load order: project directories, then user
+ * directories, each from lowest to highest priority. `agentDir` replaces
+ * `~/.omp` so profiles and `PI_CODING_AGENT_DIR` are honoured.
  */
 export function resolveRuleDirs(cwd: string, agentDir: string): string[] {
 	const home = os.homedir();
-	const dirs: string[] = [];
-	const projectDir = (name: string): string => path.resolve(cwd, name, "rules");
-	const userDir = (name: string): string => (name === ".omp" ? path.join(agentDir, "rules") : path.join(home, name, "rules"));
-	// Lowest precedence first: project dirs (reverse priority), then user dirs
-	// (reverse priority), so `.omp` is applied last within each level.
-	for (const { dir } of [...CONFIG_DIR_NAMES].reverse()) dirs.push(projectDir(dir));
-	for (const { dir } of [...CONFIG_DIR_NAMES].reverse()) dirs.push(userDir(dir));
+	const lowestFirst = [...CONFIG_DIR_NAMES].reverse();
+	const dirs = [
+		...lowestFirst.map(name => path.resolve(cwd, name, "rules")),
+		...lowestFirst.map(name => (name === ".omp" ? path.join(agentDir, "rules") : path.join(home, name, "rules"))),
+	];
 	return [...new Set(dirs)];
 }
 
-/** Collect every rule file: discovered directories first, then explicit extras. */
-export function loadRuleFiles(settings: PluginSettings, dirs: string[], cwd: string): ResolvedRuleFiles {
+/** List rule files without reading them, so an unchanged set can skip the read. */
+export function listRuleFiles(settings: PluginSettings, dirs: string[], cwd: string): RuleFileList {
 	const searchedDirs = dirs.filter(dir => fs.existsSync(dir));
 	const paths: string[] = [];
 	for (const dir of searchedDirs) {
@@ -76,25 +67,38 @@ export function loadRuleFiles(settings: PluginSettings, dirs: string[], cwd: str
 			if (entry.endsWith(".rules")) paths.push(path.join(dir, entry));
 		}
 	}
-	// Explicitly configured files are the highest-precedence input: they are the
-	// operator's own override, not a discovered default.
 	for (const extra of settings.extraRuleFiles) {
-		const resolved = path.isAbsolute(extra) ? extra : path.resolve(cwd, extra);
+		const resolved = path.resolve(cwd, extra);
 		if (!paths.includes(resolved)) paths.push(resolved);
 	}
-	const files: RuleFile[] = [];
-	for (const file of paths) {
-		try {
-			files.push({ path: file, content: fs.readFileSync(file, "utf8") });
-		} catch {
-			// A file that disappears between listing and reading is skipped; a
-			// missing explicitly-configured file shows up in `/execpolicy files`.
-		}
-	}
-	return { files, searchedDirs };
+	// "Don't ask again" rules must apply even when the amendment file sits
+	// outside every discovered directory.
+	const amendFile = path.resolve(cwd, settings.amendFile);
+	if (!paths.includes(amendFile) && fs.existsSync(amendFile)) paths.push(amendFile);
+	return { paths, searchedDirs };
 }
 
-/** Append a rule line to the amendment file, creating it (and its directory) if needed. */
+/**
+ * Read listed rule files. A configured extra that cannot be read is reported;
+ * a discovered file that disappeared since listing is skipped.
+ */
+export function readRuleFiles(list: RuleFileList, settings: PluginSettings, cwd: string): ResolvedRuleFiles {
+	const explicit = new Set(settings.extraRuleFiles.map(extra => path.resolve(cwd, extra)));
+	const files: RuleFile[] = [];
+	const unreadable: ResolvedRuleFiles["unreadable"] = [];
+	for (const file of list.paths) {
+		try {
+			files.push({ path: file, content: fs.readFileSync(file, "utf8") });
+		} catch (error) {
+			if (explicit.has(file)) {
+				unreadable.push({ path: file, error: error instanceof Error ? error.message : String(error) });
+			}
+		}
+	}
+	return { files, searchedDirs: list.searchedDirs, unreadable };
+}
+
+/** Append a rule line to the amendment file, creating it and its directory if needed. */
 export function appendRule(file: string, line: string): void {
 	fs.mkdirSync(path.dirname(file), { recursive: true });
 	let existing = "";

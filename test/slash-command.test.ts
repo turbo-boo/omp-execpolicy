@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { registerExecpolicyCommand } from "../src/slash-command.ts";
 import { buildPolicy, type Policy } from "../src/policy.ts";
-import { loadRuleFiles, resolveRuleDirs } from "../src/rule-files.ts";
+import { listRuleFiles, readRuleFiles, resolveRuleDirs } from "../src/rule-files.ts";
 import { resolveSettings, type PluginSettings } from "../src/settings.ts";
 import type { EngineState } from "../src/state.ts";
 
@@ -13,14 +16,17 @@ prefix_rule(pattern = ["git", "reset", "--hard"], decision = "forbidden", justif
 prefix_rule(pattern = ["cp"], decision = "prompt")
 `;
 
+function settingsWith(overrides: Partial<PluginSettings> = {}): PluginSettings {
+	return { ...resolveSettings({}, "/home/user/.omp/agent"), ...overrides };
+}
+
 /** Build a state the way the engine would, without touching the harness. */
 function stateFor(content: string, overrides: Partial<PluginSettings> = {}): EngineState {
-	const settings = { ...resolveSettings({}, "/home/user/.omp/agent"), ...overrides };
 	const files = content.length === 0 ? [] : [{ path: "/repo/.omp/rules/test.rules", content }];
 	const loaded = buildPolicy(files);
 	return {
-		settings,
-		resolved: { files, searchedDirs: ["/repo/.omp/rules"] },
+		settings: settingsWith(overrides),
+		resolved: { files, searchedDirs: ["/repo/.omp/rules"], unreadable: [] },
 		loaded,
 		policy: loaded.policy,
 		judgePolicy: undefined,
@@ -189,21 +195,37 @@ describe("/execpolicy dispatch", () => {
 });
 
 describe("rule-file discovery", () => {
-	it("searches the omp config layout for both scopes, lowest precedence first", () => {
+	it("orders project directories before user directories, agent dir last", () => {
 		const dirs = resolveRuleDirs("/repo", "/home/user/.omp/agent");
 		assert.equal(dirs[0], "/repo/.gemini/rules");
-		assert.ok(dirs.includes("/repo/.omp/rules"));
-		assert.ok(dirs.includes("/home/user/.omp/agent/rules"));
-		// The project `.omp` directory is the highest-precedence discovered input.
+		assert.equal(dirs[3], "/repo/.omp/rules");
 		assert.equal(dirs.at(-1), "/home/user/.omp/agent/rules");
 		assert.equal(new Set(dirs).size, dirs.length);
 	});
 
-	it("loads only .rules files and honours explicit extras", () => {
-		const settings = { ...resolveSettings({}, "/home/user/.omp/agent"), extraRuleFiles: ["/repo/extra.rules"] };
-		const resolved = loadRuleFiles(settings, ["/definitely/missing"], "/repo");
-		assert.deepEqual(resolved.searchedDirs, []);
-		assert.deepEqual(resolved.files.map(file => file.path), []);
+	it("loads .rules files, explicit extras, and an amendment file outside the searched directories", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "execpolicy-"));
+		try {
+			const dir = path.join(root, "rules");
+			fs.mkdirSync(dir);
+			fs.writeFileSync(path.join(dir, "a.rules"), RULES);
+			fs.writeFileSync(path.join(dir, "notes.md"), "not a rule file");
+			fs.writeFileSync(path.join(root, "extra.rules"), RULES);
+			fs.writeFileSync(path.join(root, "amend.rules"), RULES);
+			const settings = settingsWith({
+				extraRuleFiles: ["extra.rules", "missing.rules"],
+				amendFile: path.join(root, "amend.rules"),
+			});
+			const resolved = readRuleFiles(listRuleFiles(settings, [dir, path.join(root, "absent")], root), settings, root);
+			assert.deepEqual(resolved.searchedDirs, [dir]);
+			assert.deepEqual(
+				resolved.files.map(file => path.relative(root, file.path)),
+				["rules/a.rules", "extra.rules", "amend.rules"],
+			);
+			assert.deepEqual(resolved.unreadable.map(file => path.relative(root, file.path)), ["missing.rules"]);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
 	});
 });
 

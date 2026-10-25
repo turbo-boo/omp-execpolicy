@@ -36,9 +36,6 @@ import type { EngineState } from "./state.ts";
 import { renderTranscript } from "./transcript.ts";
 import { registerExecpolicyCommand } from "./slash-command.ts";
 
-/** Must match `name` in package.json so plugin settings resolve. */
-const PLUGIN_NAME = "omp-execpolicy";
-
 // Option labels follow Codex's exec-approval dialog, including the initial
 // cursor on "Yes, proceed" (`approval_overlay.rs` `exec_options`). The final
 // label names the agent rather than Codex, since this plugin runs in omp.
@@ -53,7 +50,7 @@ const AMEND_JUSTIFICATION = "Approved by the user from the execution-policy prom
 export default function execPolicyExtension(pi: ExtensionAPI): void {
 	// `pi.pi` is the already-loaded harness namespace, so `getAgentDir` is a
 	// property read rather than an import the plugin would have to resolve.
-	const engine = new Engine({ pluginName: PLUGIN_NAME, agentDir: pi.pi.getAgentDir() });
+	const engine = new Engine(pi.pi.getAgentDir());
 	/** Commands the user approved for this session ("don't ask again" without a rule). */
 	const sessionApprovals = new Set<string>();
 
