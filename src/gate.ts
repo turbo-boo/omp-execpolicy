@@ -128,14 +128,15 @@ const BANNED_AMENDMENT_PREFIXES: string[][] = [
 ];
 
 export function heuristicsFor(settings: PluginSettings): HeuristicsFallback {
-	return (argv, command) => {
-		const match = dangerousCommandMatch(argv);
+	return segment => {
+		const match = segment.unresolved ? "unresolved" : dangerousCommandMatch(segment.argv);
 		if (match === undefined) return undefined;
-		// Codex: a dangerous command is forbidden when the policy forbids
-		// prompting at all, otherwise it prompts.
+		// As in Codex: a dangerous command prompts, or is forbidden when
+		// prompting is disabled.
+		const label = match === "unresolved" ? "Command not analysable" : "Dangerous command";
 		return {
 			decision: settings.ask === "never" ? "forbidden" : "prompt",
-			justification: `Dangerous command (${describeDangerousMatch(match)}): ${command}`,
+			justification: `${label} (${describeDangerousMatch(match)}): ${segment.text}`,
 		};
 	};
 }

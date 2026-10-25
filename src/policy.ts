@@ -1,19 +1,15 @@
 /**
- * Compiled execution policy: the rule index plus the evaluation Codex's
- * `codex-execpolicy check` performs.
+ * Compiled execution policy and the evaluation `codex execpolicy check` does.
  *
- * Matching order mirrors upstream: exact first-token rules win; only when no
- * rule matches does basename fallback run for an absolute program path; only
- * when that also finds nothing does a heuristics fallback apply. The returned
- * decision is the strictest verdict across every match, and every segment of a
- * compound command is evaluated before aggregation.
+ * Each segment of a command is matched in Codex's order: rules for the exact
+ * program name, then basename fallback for an absolute program path, then the
+ * heuristics fallback. The result is the strictest decision over all segments.
  */
 
 import {
 	analyzeCommand,
 	basenameOfProgram,
 	isAbsoluteProgram,
-	type CommandAnalysis,
 	type CommandSegment,
 } from "./command.ts";
 import { strictestDecision, type Decision } from "./decision.ts";
@@ -66,11 +62,11 @@ export interface LoadedPolicy {
 	counts: Record<string, number>;
 }
 
-/** Fallback verdict for a segment no rule matched; `undefined` = no opinion. */
-export type HeuristicsFallback = (
-	argv: string[],
-	command: string,
-) => { decision: Decision; justification?: string } | undefined;
+/**
+ * Verdict for a segment no rule matched, or `undefined` for none. It also
+ * receives unresolved segments, which rules never see.
+ */
+export type HeuristicsFallback = (segment: CommandSegment) => { decision: Decision; justification?: string } | undefined;
 
 function patternMatches(pattern: PatternToken[], argv: string[]): string[] | undefined {
 	if (argv.length < pattern.length) return undefined;
@@ -91,10 +87,6 @@ export class Policy {
 	private constructor(rulesByProgram: Map<string, PrefixRuleSpec[]>, hostExecutables: Map<string, string[]>) {
 		this.#rulesByProgram = rulesByProgram;
 		this.#hostExecutables = hostExecutables;
-	}
-
-	static empty(): Policy {
-		return new Policy(new Map(), new Map());
 	}
 
 	static fromRuleFiles(files: ParsedRuleFile[]): Policy {
@@ -207,36 +199,30 @@ export class Policy {
 		return matches;
 	}
 
-	#matchesFor(argv: string[], command: string, heuristics: HeuristicsFallback | undefined): RuleMatch[] {
-		if (argv.length === 0) return [];
-		const exact = this.#matchExact(argv, command);
-		if (exact.length > 0) return exact;
-		const resolved = this.#matchHostExecutable(argv, command);
-		if (resolved.length > 0) return resolved;
-		if (heuristics === undefined) return [];
-		const fallback = heuristics(argv, command);
+	#matchesFor(segment: CommandSegment, heuristics: HeuristicsFallback | undefined): RuleMatch[] {
+		// The argv of an unresolved segment is not what will run, so no rule may
+		// match it.
+		if (!segment.unresolved && segment.argv.length > 0) {
+			const exact = this.#matchExact(segment.argv, segment.text);
+			if (exact.length > 0) return exact;
+			const resolved = this.#matchHostExecutable(segment.argv, segment.text);
+			if (resolved.length > 0) return resolved;
+		}
+		const fallback = heuristics?.(segment);
 		if (fallback === undefined) return [];
 		const match: HeuristicsRuleMatch = {
 			kind: "heuristics",
-			command,
+			command: segment.text,
 			decision: fallback.decision,
 		};
 		if (fallback.justification !== undefined) match.justification = fallback.justification;
 		return [match];
 	}
 
-	/**
-	 * Judge one command line. Every literal segment is evaluated; the returned
-	 * decision is the strictest verdict and unmatched segments contribute
-	 * nothing beyond appearing in `segments`.
-	 */
+	/** Judge one command line; segments nothing matched contribute no decision. */
 	check(command: string, heuristics?: HeuristicsFallback): Evaluation {
-		const analysis: CommandAnalysis = analyzeCommand(command);
-		const matchedRules: RuleMatch[] = [];
-		for (const segment of analysis.segments) {
-			if (segment.unresolved) continue;
-			matchedRules.push(...this.#matchesFor(segment.argv, segment.text, heuristics));
-		}
+		const analysis = analyzeCommand(command);
+		const matchedRules = analysis.segments.flatMap(segment => this.#matchesFor(segment, heuristics));
 		const decision = strictestDecision(matchedRules.map(match => match.decision));
 		const evaluation: Evaluation = { matchedRules, segments: analysis.segments, writeTargets: analysis.writeTargets };
 		if (decision !== undefined) evaluation.decision = decision;
@@ -318,3 +304,4 @@ export function evaluationToJson(evaluation: Evaluation): Record<string, unknown
 	if (evaluation.decision !== undefined) payload.decision = evaluation.decision;
 	return payload;
 }
+

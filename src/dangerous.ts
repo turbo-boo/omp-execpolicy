@@ -1,18 +1,13 @@
 /**
- * Hardcoded dangerous-command heuristics.
+ * Dangerous-command heuristics, ported from Codex's `is_dangerous_command.rs`.
  *
- * Codex pairs its rule engine with a small, deterministic detector that decides
- * the verdict for commands *no rule matched* (`is_dangerous_command.rs`). The
- * rule set is deliberately narrow: a forced `rm` (POSIX) or a destructive
- * cmdlet (Windows/PowerShell) is the only thing classified as dangerous on its
- * own; everything else falls through to the approval policy.
- *
- * The same wrapper unwrapping applies here — `sudo rm -rf /`, `env A=1 rm -rf
- * /`, and `trap 'rm -rf /' EXIT` all resolve to the forced `rm` — with a depth
- * cap that fails closed (`unresolved`) rather than silently allowing deep nesting.
+ * They decide segments no rule matched. Only a forced `rm` (and, on Windows, a
+ * forced or recursive delete command) counts as dangerous; everything else
+ * falls through to the `unmatched` setting. `sudo`, `env`, and `trap` actions
+ * are looked through, with a depth cap that reports `unresolved`.
  */
 
-import { basenameOfProgram } from "./command.ts";
+import { analyzeCommand, basenameOfProgram } from "./command.ts";
 
 export type DangerousMatch = "forced_rm" | "other" | "unresolved";
 
@@ -85,10 +80,7 @@ function powershellWordsMatch(command: string[]): boolean {
 	return /\b(remove-item|ri|rm|del|erase|rd|rmdir)\b/.test(script) && /(-force|\/force|-recurse)/.test(script);
 }
 
-/**
- * Returns the dangerous-command rule matched by an already-tokenized command.
- * `unresolved` mirrors upstream's `Other`-on-depth-exceeded fail-closed result.
- */
+/** The heuristic `command` trips, if any. `unresolved` means the nesting was too deep to tell. */
 export function dangerousCommandMatch(command: string[], depth = 0): DangerousMatch | undefined {
 	if (depth > MAX_WRAPPER_DEPTH) return "unresolved";
 	const program = command[0] === undefined ? undefined : executableNameLookupKey(command[0]);
@@ -97,11 +89,12 @@ export function dangerousCommandMatch(command: string[], depth = 0): DangerousMa
 	if (program === "sudo") return dangerousCommandMatch(command.slice(1), depth + 1);
 	if (program === "env") return dangerousCommandMatch(command.slice(envProgramIndex(command)), depth + 1);
 	if (program === "trap") {
-		let actionIndex = 1;
-		if (command[actionIndex] === "--") actionIndex += 1;
-		const action = command[actionIndex];
-		if (action !== undefined && !action.startsWith("-")) {
-			return dangerousCommandMatch(["sh", "-c", action], depth + 1);
+		const action = command[command[1] === "--" ? 2 : 1];
+		if (action === undefined || action.startsWith("-")) return undefined;
+		// The action is a shell script run later; judge each command in it.
+		for (const segment of analyzeCommand(action).segments) {
+			const match = segment.unresolved ? "unresolved" : dangerousCommandMatch(segment.argv, depth + 1);
+			if (match !== undefined) return match;
 		}
 		return undefined;
 	}
@@ -115,5 +108,5 @@ export function dangerousCommandMatch(command: string[], depth = 0): DangerousMa
 export function describeDangerousMatch(match: DangerousMatch): string {
 	if (match === "forced_rm") return "forced rm (rm -f / rm -rf)";
 	if (match === "other") return "destructive delete command";
-	return "command nesting exceeded the analysis depth cap";
+	return "nesting too deep or unterminated quote";
 }

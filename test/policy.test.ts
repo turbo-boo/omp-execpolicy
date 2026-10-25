@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { buildPolicy, evaluationToJson, Policy } from "../src/policy.ts";
+import { buildPolicy, evaluationToJson } from "../src/policy.ts";
 import { parseRuleFile, renderAllowAmendment } from "../src/rules.ts";
 import { analyzeCommand } from "../src/command.ts";
 
@@ -271,11 +271,11 @@ describe("withPrefixRule", () => {
 	});
 });
 
-describe("unresolvable segments", () => {
-	it("are skipped rather than matched", () => {
-		const policy = Policy.empty();
-		const evaluation = policy.check(`${"sudo ".repeat(12)}rm -rf /`);
-		assert.equal(evaluation.decision, undefined);
-		assert.equal(analyzeCommand(`${"sudo ".repeat(12)}rm -rf /`).segments.some(segment => segment.unresolved), true);
+describe("unresolved segments", () => {
+	it("are never matched by a rule", () => {
+		const { policy } = load({ path: "test.rules", content: 'prefix_rule(pattern = ["rm"], decision = "allow")' });
+		const command = `${"sudo ".repeat(12)}rm -rf /`;
+		assert.equal(analyzeCommand(command).segments.some(segment => segment.unresolved), true);
+		assert.equal(policy.check(command).decision, undefined);
 	});
 });

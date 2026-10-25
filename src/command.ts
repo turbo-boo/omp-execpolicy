@@ -1,20 +1,15 @@
 /**
  * Shell command decomposition.
  *
- * A policy that only ever sees the raw string cannot judge `bash -c 'git reset
- * --hard'`, `sudo rm -rf /`, or `a && b`. Codex solves this by parsing the
- * command into literal sub-commands before evaluating the policy; this module
- * is the same idea reduced to what a rule matcher needs:
+ * Rules match argv prefixes, so `bash -c 'git reset --hard'`, `sudo rm -rf /`
+ * and `a && b` have to be taken apart first, as Codex does:
  *
- *   - split top-level `&&`, `||`, `;`, `|`, and newlines (quote/paren aware)
- *   - shlex-tokenize each piece, lifting `> target` out of the argument vector
- *   - recurse into `sh -c '<script>'` bodies and unwrap launcher wrappers
- *     (`sudo`, `env`, `timeout`, …) so the judged program is the one that
- *     actually runs
+ *   - split top-level `&&`, `||`, `;`, `|`, `&`, and newlines (quote aware)
+ *   - tokenize each piece shlex-style, lifting `> target` out of argv
+ *   - inline `sh -c '<script>'` bodies and unwrap launchers (`sudo`, `env`,
+ *     `timeout`, …) so the judged program is the one that runs
  *
- * Nothing here evaluates substitutions: `$(...)`, backticks and `${...}` are
- * carried through as opaque text, exactly as Codex treats non-literal shell
- * input (a command no rule can match falls back to heuristics).
+ * `$(...)`, backticks and `${...}` are kept as opaque text, never evaluated.
  */
 
 export interface CommandSegment {
@@ -408,10 +403,8 @@ function stripWrapperArguments(argv: string[], spec: WrapperSpec): string[] {
 
 /**
  * Decompose a command line into the literal sub-commands a policy can judge.
- * Nested `sh -c` bodies are inlined and launcher wrappers are unwrapped; a
- * chain longer than {@link MAX_NESTING_DEPTH} yields an unresolvable segment,
- * mirroring Codex's "fail closed" depth cap — an unresolvable command is not
- * treated as dangerous, it is simply not matchable by rules.
+ * Nesting past {@link MAX_NESTING_DEPTH} produces an `unresolved` segment:
+ * rules never match it, and the heuristics treat it as needing approval.
  */
 export function analyzeCommand(command: string): CommandAnalysis {
 	const segments: CommandSegment[] = [];

@@ -110,6 +110,25 @@ describe("evaluateDeterministic", () => {
 		assert.equal(verdict.source, "heuristics");
 	});
 
+	it("holds a command nested past the depth cap for approval, whatever unmatched says", () => {
+		const command = `${"sudo ".repeat(12)}rm -rf /`;
+		for (const unmatched of [undefined, "allow"] as const) {
+			const { verdict } = evaluateDeterministic(policy(), command, settings({ unmatched }));
+			assert.equal(verdict.decision, "prompt", String(unmatched));
+			assert.match(verdict.reason!, /not analysable/);
+		}
+		const { verdict } = evaluateDeterministic(policy(), command, settings({ ask: "never" }));
+		assert.equal(verdict.decision, "forbidden");
+	});
+
+	it("flags a forced rm inside a trap action", () => {
+		for (const command of ["trap 'rm -rf /tmp/x' EXIT", "bash -c 'trap \"rm -rf /tmp/x\" EXIT'"]) {
+			const { verdict } = evaluateDeterministic(policy(), command, settings({ unmatched: undefined }));
+			assert.equal(verdict.decision, "prompt", command);
+			assert.equal(verdict.source, "heuristics", command);
+		}
+	});
+
 	it("judges every segment of a compound command and takes the strictest", () => {
 		const { verdict } = evaluateDeterministic(policy(), "git status && git reset --hard HEAD~1", settings());
 		assert.equal(verdict.decision, "forbidden");
