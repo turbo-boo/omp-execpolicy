@@ -333,8 +333,13 @@ function argumentCompletions(argumentText: string, models: readonly Choice[]): C
 	return items.length > 0 ? items : null;
 }
 
-function showLocalOutput(ctx: ExtensionCommandContext, output: string): void {
-	ctx.ui.setWidget(OUTPUT_WIDGET, output.split("\n"), { placement: "aboveEditor" });
+/**
+ * Show `output` above the editor. The TUI cuts string-array widgets at ten
+ * lines, so it gets a text component instead; other modes accept only arrays.
+ */
+function showOutput(pi: ExtensionAPI, ctx: ExtensionCommandContext, output: string): void {
+	const content = ctx.mode === "tui" ? () => new pi.pi.Text(output, 1, 0) : output.split("\n");
+	ctx.ui.setWidget(OUTPUT_WIDGET, content, { placement: "aboveEditor" });
 }
 
 export function registerExecpolicyCommand(pi: ExtensionAPI, loadState: LoadState): void {
@@ -403,7 +408,7 @@ export function registerExecpolicyCommand(pi: ExtensionAPI, loadState: LoadState
 					output = `Unknown subcommand ${JSON.stringify(subcommand)}.\n\n${HELP}`;
 			}
 
-			showLocalOutput(ctx, output);
+			showOutput(pi, ctx, output);
 		},
 	});
 }
