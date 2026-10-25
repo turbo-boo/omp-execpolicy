@@ -1,16 +1,12 @@
 /**
- * The verdict pipeline.
+ * The verdict pipeline, layered like Codex's `create_exec_approval_requirement`:
  *
- * Mirrors Codex's `create_exec_approval_requirement` layering:
+ *   1. rules → `allow` | `prompt` | `forbidden`
+ *   2. segments no rule matched → dangerous-command heuristics
+ *   3. nothing decided → the `unmatched` setting
  *
- *   1. rules decide → `allow` | `prompt` | `forbidden`
- *   2. no rule matched → dangerous-command heuristics decide (`prompt`, or
- *      `forbidden` when prompting is impossible)
- *   3. still nothing → the configured `unmatched` verdict
- *   4. still nothing → the model judge (when enabled)
- *
- * Pure functions only: the caller owns the UI, the judge call, and rule
- * amendments, so this logic stays testable without a session.
+ * {@link planGate} then decides who acts on the verdict. Pure functions only;
+ * the caller owns the UI, the reviewer call, and rule amendments.
  */
 
 import { dangerousCommandMatch, describeDangerousMatch } from "./dangerous.ts";
@@ -127,6 +123,9 @@ const BANNED_AMENDMENT_PREFIXES: string[][] = [
 	["zsh", "-lc"],
 ];
 
+/** Justification recorded with a "don't ask again" allow rule. */
+export const AMENDMENT_JUSTIFICATION = "Approved by the user from the execution-policy prompt.";
+
 export function heuristicsFor(settings: PluginSettings): HeuristicsFallback {
 	return segment => {
 		const match = segment.unresolved ? "unresolved" : dangerousCommandMatch(segment.argv);
@@ -223,42 +222,25 @@ export function describeRuleReason(evaluation: Evaluation, decision: Decision): 
 }
 
 /**
- * What the gate does with a verdict.
+ * Who acts on a verdict.
  *
- * `review` is the composition Codex uses for auto-review: a verdict that needs
- * approval is handed to the model reviewer *instead of* the user prompt, so the
- * reviewer stands in for the approval rather than sitting behind it. Reading the
- * reviewer as "only for commands no rule decided" would make it unreachable
- * whenever `unmatched` is set — the reviewer would never see a `prompt` verdict.
+ * With `judge` on, the reviewer answers in place of the user for every verdict
+ * that is not already `allow` or `forbidden`, including "no verdict". This is
+ * Codex's auto-review for its `Shell` scope; `judge` off is the `Disabled` mode.
  */
 export type GateStep = "run" | "block" | "review" | "ask" | "pass";
 
 export function planGate(verdict: DeterministicVerdict, settings: PluginSettings): GateStep {
-	// Forbidden is final: no rule, heuristic, or reviewer can lift it.
+	// Nothing, including the reviewer, can lift a forbidden verdict.
 	if (verdict.decision === "forbidden") return "block";
-	// Allowed needs no approval, so there is nothing to review.
 	if (verdict.decision === "allow") return "run";
-	// Who answers a `prompt` verdict is the Codex scope toggle, not a rule-level
-	// choice: Codex gives each approval *category* (`GuardianScope::Shell`,
-	// `FileChanges`, `Mcp`, …) a `GuardianReviewMode`, and an omitted category is
-	// `Disabled` — the user answers. This plugin's only category is `Shell`, so
-	// `judge` is that same toggle: on = `Synchronous`, off = `Disabled`.
-	//
-	// Codex offers nothing finer. A rule there cannot say "ask the user"; the
-	// closest is `Granular { rules: false }`, which turns a rule's prompt into a
-	// *block*. Deliberately not modeled here — a block is not a question, and
-	// inventing a fourth verdict would put this plugin off Codex's vocabulary.
 	if (settings.judge) return "review";
-	// Without a reviewer a `prompt` verdict is the user's to answer; no verdict at
-	// all means the harness's own approval gate is the only gate.
+	// No verdict at all leaves the command to omp's own approval gate.
 	return verdict.decision === "prompt" ? "ask" : "pass";
 }
 
 export function formatBlockReason(verdict: DeterministicVerdict): string {
-	if (verdict.decision === "forbidden") {
-		return `Blocked by execution policy.\n${verdict.reason ?? ""}`.trimEnd();
-	}
-	return "Blocked by execution policy.";
+	return verdict.reason === undefined ? "Blocked by execution policy." : `Blocked by execution policy.\n${verdict.reason}`;
 }
 
 export interface PromptBody {
@@ -309,14 +291,11 @@ export function planAmendment(
 	) {
 		return undefined;
 	}
-	const amended = policy.withPrefixRule(argv, "allow", "Approved by the user from the execution-policy prompt.");
-	// The amendment must leave the whole line runnable. "Runnable" means no other
-	// segment still prompts or blocks — not that every segment matches a rule:
-	// `rm -rf build && echo done` is fine to remember, while
-	// `rm -rf a && rm -rf b` is not, because the second half would still prompt.
-	// Codex frames this as every parsed command becoming `Allow`; the only
-	// difference here is that an unmatched command is reported as "no opinion"
-	// rather than being coerced to `allow`.
+	const amended = policy.withPrefixRule(argv, "allow", AMENDMENT_JUSTIFICATION);
+	// The amendment must leave the whole line runnable: no other segment may
+	// still prompt or block. `rm -rf build && echo done` qualifies, while
+	// `rm -rf a && rm -rf b` does not. Unlike Codex, a segment with no verdict
+	// counts as runnable rather than being coerced to `allow`.
 	const heuristics = heuristicsFor(settings);
 	const stillDecides = evaluation.segments.some(segment => {
 		const decision = amended.check(segment.text, heuristics).decision;

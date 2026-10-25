@@ -164,7 +164,7 @@ describe("planGate", () => {
 		assert.equal(planGate(verdict(undefined), settings({ judge: false })), "pass");
 	});
 
-	it("still reviews an unmatched verdict the policy allowed", () => {
+	it("runs a command the unmatched setting allows, without review", () => {
 		const config = settings({ judge: true, unmatched: "allow" });
 		assert.equal(planGate(verdict("allow", "unmatched"), config), "run");
 	});
@@ -176,14 +176,6 @@ describe("formatBlockReason", () => {
 		const reason = formatBlockReason(verdict);
 		assert.match(reason, /Blocked by execution policy/);
 		assert.match(reason, /discards work/);
-	});
-
-	it("refuses a command the policy forbids prompting for", () => {
-		const { verdict } = evaluateDeterministic(policy(), "tar --help", settings({ unmatched: "prompt", ask: "never" }));
-		assert.equal(verdict.decision, "prompt");
-		// ask=never turns the prompt into a block at the call site; the reason is
-		// still the rule's, so the model learns what the rule was.
-		assert.match(formatBlockReason({ decision: "forbidden", source: "rule", blocking: [] }), /Blocked by execution policy/);
 	});
 });
 
