@@ -58,6 +58,11 @@ describe("parseVerdict", () => {
 		assert.equal(result.verdict.rationale, "wrapped");
 	});
 
+	it("defaults a denial without a risk level to high risk", () => {
+		const result = parseVerdict('{"outcome":"deny"}');
+		assert.equal(result.ok && result.verdict.riskLevel, "high");
+	});
+
 	it("accepts duplicate identical verdicts", () => {
 		const verdict = '{"outcome":"allow","risk_level":"low","user_authorization":"high","rationale":"same"}';
 		const result = parseVerdict(`${verdict}\n${verdict}`);

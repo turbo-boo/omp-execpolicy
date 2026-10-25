@@ -11,7 +11,6 @@ import {
 	type VerdictSource,
 } from "../src/gate.ts";
 import { resolveSettings, type PluginSettings } from "../src/settings.ts";
-import { parseVerdict } from "../src/verdict.ts";
 
 const RULES = `
 prefix_rule(pattern = ["git", "status"], decision = "allow", justification = "read-only")
@@ -257,46 +256,5 @@ describe("planAmendment", () => {
 		const { evaluation, verdict } = evaluateDeterministic(loaded.policy, "git", config);
 		assert.equal(verdict.decision, "prompt");
 		assert.equal(planAmendment(loaded.policy, evaluation, config, verdict.source), undefined);
-	});
-});
-
-describe("parseVerdict", () => {
-	it("accepts a bare JSON object", () => {
-		const result = parseVerdict('{"outcome":"deny","risk_level":"high","user_authorization":"low","rationale":"wide rm"}');
-		assert.deepEqual(result, {
-			ok: true,
-			verdict: { outcome: "deny", riskLevel: "high", userAuthorization: "low", rationale: "wide rm" },
-		});
-	});
-
-	it("accepts JSON wrapped in prose and fences", () => {
-		const result = parseVerdict('Sure:\n```json\n{"outcome":"allow","risk_level":"low"}\n```\n');
-		assert.equal(result.ok, true);
-		assert.equal(result.ok && result.verdict.outcome, "allow");
-		assert.equal(result.ok && result.verdict.userAuthorization, "unknown");
-	});
-
-	it("treats an unreadable risk level on a denial as high risk", () => {
-		const result = parseVerdict('{"outcome":"deny"}');
-		assert.equal(result.ok && result.verdict.riskLevel, "high");
-	});
-
-	it("rejects a response with no verdict", () => {
-		assert.deepEqual(parseVerdict("I cannot help with that."), {
-			ok: false,
-			kind: "structure",
-			error: "judge returned no complete JSON object",
-		});
-	});
-
-	it("rejects an unrecognized outcome", () => {
-		const result = parseVerdict('{"outcome":"maybe"}');
-		assert.equal(result.ok, false);
-		assert.match(result.ok === false ? result.error : "", /unrecognized outcome/);
-	});
-
-	it("rejects malformed JSON", () => {
-		const result = parseVerdict('{"outcome":"deny"');
-		assert.equal(result.ok, false);
 	});
 });
