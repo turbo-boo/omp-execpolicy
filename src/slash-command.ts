@@ -10,45 +10,43 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@o
 import { evaluationToJson, type Evaluation } from "./policy.ts";
 import { describeRuleReason, evaluateDeterministic, heuristicsFor } from "./gate.ts";
 import { renderPattern } from "./rules.ts";
+import { SETTING_CHOICES, SETTING_KEYS, type SettingKey } from "./settings.ts";
 import type { EngineState, LoadState } from "./state.ts";
 
 const OUTPUT_WIDGET = "execpolicy-output";
 const PLUGIN_NAME = "omp-execpolicy";
 
+/** omp's built-in model roles; only those that resolve are offered. */
+const MODEL_ROLES = ["smol", "slow", "default", "plan", "commit", "tiny", "task", "vision", "advisor"];
+
 type CompletionItem = { value: string; label: string; description?: string };
 
-const SUBCOMMAND_COMPLETIONS: CompletionItem[] = [
-	{ value: "status", label: "status", description: "Show execpolicy status" },
-	{ value: "model", label: "model", description: "Show or set judge model" },
-	{ value: "config", label: "config", description: "Read or write plugin settings" },
-	{ value: "rules", label: "rules", description: "List compiled rules" },
-	{ value: "files", label: "files", description: "List rule files and diagnostics" },
-	{ value: "check", label: "check", description: "Evaluate a command" },
-	{ value: "explain", label: "explain", description: "Explain a command verdict" },
-	{ value: "help", label: "help", description: "Show command help" },
+interface Choice {
+	label: string;
+	description?: string;
+}
+
+const SUBCOMMANDS: readonly Choice[] = [
+	{ label: "status", description: "Show execpolicy status" },
+	{ label: "model", description: "Show or set judge model" },
+	{ label: "config", description: "Read or write plugin settings" },
+	{ label: "rules", description: "List compiled rules" },
+	{ label: "files", description: "List rule files and diagnostics" },
+	{ label: "check", description: "Evaluate a command" },
+	{ label: "explain", description: "Explain a command verdict" },
+	{ label: "help", description: "Show command help" },
 ];
 
-const CONFIG_ACTION_COMPLETIONS: CompletionItem[] = [
-	{ value: "list", label: "list", description: "List plugin settings" },
-	{ value: "get", label: "get", description: "Read a setting" },
-	{ value: "set", label: "set", description: "Persist a setting" },
-	{ value: "reset", label: "reset", description: "Restore a setting default" },
+const CONFIG_ACTIONS: readonly Choice[] = [
+	{ label: "list", description: "List plugin settings" },
+	{ label: "get", description: "Read a setting" },
+	{ label: "set", description: "Persist a setting" },
+	{ label: "reset", description: "Restore a setting default" },
 ];
 
-const CONFIG_KEYS = [
-	"enabled",
-	"ask",
-	"unmatched",
-	"judge",
-	"judgeModel",
-	"judgeTimeoutMs",
-	"judgeRetries",
-	"judgeOnError",
-	"judgePolicy",
-	"extraRuleFiles",
-	"amendRules",
-	"amendFile",
-] as const;
+function isSettingKey(key: string): key is SettingKey {
+	return (SETTING_KEYS as string[]).includes(key);
+}
 
 type RuntimeControls = {
 	exec?: (
@@ -275,60 +273,64 @@ async function handleConfig(pi: ExtensionAPI, ctx: ExtensionCommandContext, args
 	return result.output;
 }
 
-function filterCompletions(items: CompletionItem[], prefix: string): CompletionItem[] | null {
-	const needle = prefix.trim().toLowerCase();
-	const filtered = needle.length === 0 ? items : items.filter(item => item.value.toLowerCase().startsWith(needle));
-	return filtered.length > 0 ? filtered : null;
-}
-
-function modelCompletions(ctx: ExtensionContext): CompletionItem[] {
-	const out: CompletionItem[] = [];
+function modelChoices(ctx: ExtensionContext): Choice[] {
+	const choices: Choice[] = [];
 	const seen = new Set<string>();
-	for (const role of ["@smol", "@slow", "@plan", "@judge", "@default"]) {
-		if (ctx.models.resolve(role) === undefined) continue;
-		seen.add(role);
-		out.push({ value: role, label: role, description: "model role" });
+	for (const role of MODEL_ROLES) {
+		const model = ctx.models.resolve(`@${role}`);
+		if (model === undefined) continue;
+		choices.push({ label: `@${role}`, description: `${model.provider}/${model.id}` });
 	}
 	for (const model of ctx.models.list()) {
-		const value = `${model.provider}/${model.id}`;
-		if (seen.has(value)) continue;
-		seen.add(value);
-		out.push({ value, label: value });
+		const selector = `${model.provider}/${model.id}`;
+		if (seen.has(selector)) continue;
+		seen.add(selector);
+		choices.push({ label: selector, description: model.name });
 	}
-	return out;
+	return choices;
 }
 
-function configKeyCompletions(prefix: string): CompletionItem[] | null {
-	return filterCompletions(
-		CONFIG_KEYS.map(key => ({ value: key, label: key })),
-		prefix,
-	);
-}
+/**
+ * Completions for the text after `/execpolicy `.
+ *
+ * omp replaces the whole argument text with the chosen `value`, so each value
+ * repeats the words already typed and ends with a space for the next word.
+ */
+function argumentCompletions(argumentText: string, models: readonly Choice[]): CompletionItem[] | null {
+	const headEnd = argumentText.search(/\S*$/);
+	const head = argumentText.slice(0, headEnd);
+	const word = argumentText.slice(headEnd).toLowerCase();
+	const [first, second, third, ...extra] = head.trim().split(/\s+/).filter(Boolean);
 
-function argumentCompletions(argumentPrefix: string, models: CompletionItem[]): CompletionItem[] | null {
-	const firstSpace = argumentPrefix.indexOf(" ");
-	if (firstSpace === -1) return filterCompletions(SUBCOMMAND_COMPLETIONS, argumentPrefix);
-
-	const subcommand = argumentPrefix.slice(0, firstSpace).trim().toLowerCase();
-	const rest = argumentPrefix.slice(firstSpace + 1);
-
-	if (subcommand === "model" || subcommand === "judge-model") {
-		if (rest.includes(" ")) return null;
-		return filterCompletions(models, rest);
+	let choices: readonly Choice[] | undefined;
+	let substring = false;
+	if (first === undefined) {
+		choices = SUBCOMMANDS;
+	} else if (first === "model" && second === undefined) {
+		choices = models;
+		substring = true;
+	} else if (first === "config" && extra.length === 0) {
+		if (second === undefined) choices = CONFIG_ACTIONS;
+		else if (third === undefined && (second === "get" || second === "set" || second === "reset")) {
+			choices = SETTING_KEYS.map(key => ({ label: key }));
+		} else if (third !== undefined && second === "set" && isSettingKey(third)) {
+			substring = third === "judgeModel";
+			choices = substring ? models : SETTING_CHOICES[third]?.map(label => ({ label }));
+		}
 	}
+	if (choices === undefined) return null;
 
-	if (subcommand !== "config") return null;
-
-	const secondSpace = rest.indexOf(" ");
-	if (secondSpace === -1) return filterCompletions(CONFIG_ACTION_COMPLETIONS, rest);
-
-	const action = rest.slice(0, secondSpace).trim().toLowerCase();
-	const valuePrefix = rest.slice(secondSpace + 1);
-	if (action === "get" || action === "set" || action === "reset" || action === "delete") {
-		if (valuePrefix.includes(" ")) return null;
-		return configKeyCompletions(valuePrefix);
-	}
-	return null;
+	const items = choices
+		.filter(choice => {
+			const label = choice.label.toLowerCase();
+			return substring ? label.includes(word) : label.startsWith(word);
+		})
+		.map(choice => ({
+			value: `${head}${choice.label} `,
+			label: choice.label,
+			...(choice.description === undefined ? {} : { description: choice.description }),
+		}));
+	return items.length > 0 ? items : null;
 }
 
 function showLocalOutput(ctx: ExtensionCommandContext, output: string): void {
@@ -336,12 +338,13 @@ function showLocalOutput(ctx: ExtensionCommandContext, output: string): void {
 }
 
 export function registerExecpolicyCommand(pi: ExtensionAPI, loadState: LoadState): void {
-	let models: CompletionItem[] = [];
-	const refreshModels = (ctx: ExtensionContext): void => {
-		models = modelCompletions(ctx);
-	};
-	pi.on("session_start", (_event, ctx) => refreshModels(ctx));
-	pi.on("session_switch", (_event, ctx) => refreshModels(ctx));
+	let models: Choice[] = [];
+	pi.on("session_start", (_event, ctx) => {
+		models = modelChoices(ctx);
+	});
+	pi.on("session_switch", (_event, ctx) => {
+		models = modelChoices(ctx);
+	});
 	pi.on("input", (_event, ctx) => {
 		ctx.ui.setWidget(OUTPUT_WIDGET, undefined);
 	});

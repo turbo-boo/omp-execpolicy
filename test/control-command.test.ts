@@ -90,6 +90,9 @@ function controlHarness(options: HarnessOptions = {}) {
 		complete(prefix: string) {
 			return getArgumentCompletions?.(prefix) ?? null;
 		},
+		values(prefix: string) {
+			return getArgumentCompletions?.(prefix)?.map(item => item.value) ?? [];
+		},
 		setSessionModel(model: { provider: string; id: string }) {
 			(ctx as any).model = model;
 		},
@@ -149,36 +152,50 @@ describe("/execpolicy local UI", () => {
 });
 
 describe("/execpolicy autocomplete", () => {
+	const h = controlHarness({
+		resolvedModels: {
+			"@smol": { provider: "opencode-go", id: "mimo-judge" },
+			"@slow": { provider: "anthropic", id: "claude-judge" },
+		},
+	});
+
+	it("keeps earlier words, because the editor replaces the whole argument text", () => {
+		assert.deepEqual(h.values("config s"), ["config set "]);
+		assert.deepEqual(h.values("config set judgeR"), ["config set judgeRetries "]);
+		assert.deepEqual(h.values("config  set  judgeR"), ["config  set  judgeRetries "]);
+		assert.deepEqual(h.values("model @sm"), ["model @smol "]);
+	});
+
 	it("offers subcommands", () => {
-		const h = controlHarness();
-		assert.deepEqual(
-			h.complete("mo")?.map(item => item.value),
-			["model"],
-		);
-		assert.ok(h.complete("")?.some(item => item.value === "config"));
+		assert.deepEqual(h.values("mo"), ["model "]);
+		assert.ok(h.values("").includes("config "));
 	});
 
-	it("offers judge model roles and resolved models", () => {
-		const h = controlHarness({
-			resolvedModels: {
-				"@smol": { provider: "opencode-go", id: "mimo-judge" },
-				"@slow": { provider: "anthropic", id: "claude-judge" },
-			},
-		});
-		const values = h.complete("model ")?.map(item => item.value) ?? [];
-		assert.ok(values.includes("@smol"));
-		assert.ok(values.includes("@slow"));
-		assert.ok(values.includes("opencode-go/mimo-judge"));
-		assert.ok(values.includes("anthropic/claude-judge"));
+	it("offers judge model roles and models by substring", () => {
+		const values = h.values("model ");
+		for (const value of ["model @smol ", "model @slow ", "model opencode-go/mimo-judge ", "model anthropic/claude-judge "]) {
+			assert.ok(values.includes(value), value);
+		}
+		assert.deepEqual(h.values("model claude"), ["model anthropic/claude-judge "]);
 	});
 
-	it("offers config actions and keys", () => {
-		const h = controlHarness();
-		assert.ok(h.complete("config ")?.some(item => item.value === "set"));
-		const keys = h.complete("config set judge")?.map(item => item.value) ?? [];
-		assert.ok(keys.includes("judgeModel"));
-		assert.ok(keys.includes("judgeRetries"));
-		assert.ok(keys.includes("judgeOnError"));
+	it("offers config actions, keys, and the values a key accepts", () => {
+		assert.deepEqual(h.values("config "), ["config list ", "config get ", "config set ", "config reset "]);
+		assert.deepEqual(h.values("config get judgeOn"), ["config get judgeOnError "]);
+		assert.deepEqual(h.values("config set unmatched "), [
+			"config set unmatched allow ",
+			"config set unmatched prompt ",
+			"config set unmatched none ",
+		]);
+		assert.deepEqual(h.values("config set judge "), ["config set judge true ", "config set judge false "]);
+		assert.ok(h.values("config set judgeModel ").includes("config set judgeModel @slow "));
+	});
+
+	it("offers nothing where no fixed set of words applies", () => {
+		assert.equal(h.complete("check "), null);
+		assert.equal(h.complete("config set judgePolicy "), null);
+		assert.equal(h.complete("config list x"), null);
+		assert.equal(h.complete("zz"), null);
 	});
 });
 
