@@ -25,7 +25,7 @@ import { renderAllowAmendment } from "./rules.ts";
 import { registerExecpolicyCommand } from "./slash-command.ts";
 import type { EngineState } from "./state.ts";
 import { Engine } from "./store.ts";
-import { renderTranscript } from "./transcript.ts";
+import { BLOCK_ENTRY_TYPE, renderTranscript, type BlockEntryData } from "./transcript.ts";
 
 // Labels and order follow Codex's exec-approval dialog, with "the agent" in
 // place of "Codex". The cursor starts on the first option, as in Codex.
@@ -75,6 +75,20 @@ export default function execPolicyExtension(pi: ExtensionAPI): void {
 		const command = typeof input.command === "string" ? input.command : "";
 		if (command.trim().length === 0) return;
 
+		const outcome = await gate(command, ctx);
+		if (outcome?.block === true) {
+			// A later review reads this back, so a retry after the user's approval
+			// is judged knowing what was blocked and why.
+			pi.appendEntry<BlockEntryData>(BLOCK_ENTRY_TYPE, {
+				toolCallId: event.toolCallId,
+				command,
+				reason: outcome.reason ?? "",
+			});
+		}
+		return outcome;
+	});
+
+	async function gate(command: string, ctx: ExtensionContext): Promise<Outcome> {
 		let state: EngineState;
 		try {
 			state = await engine.state(ctx.cwd);
@@ -99,7 +113,7 @@ export default function execPolicyExtension(pi: ExtensionAPI): void {
 			case "review":
 				return sessionApprovals.has(command) ? undefined : await review(call, verdict);
 		}
-	});
+	}
 
 	/** Show the approval dialog for a `prompt` verdict. */
 	async function askUser(call: PendingCall, verdict: DeterministicVerdict): Promise<Outcome> {
