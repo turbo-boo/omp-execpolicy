@@ -14,8 +14,8 @@ function messageEntry(role: string, content: unknown, index = 0, fields: Record<
 	} as unknown as SessionEntry;
 }
 
-function askCall(id: string, questions: unknown[], index: number): SessionEntry {
-	return messageEntry("assistant", [{ type: "toolCall", id, name: "ask", arguments: { questions } }], index);
+function askCall(id: string, html: string, index: number): SessionEntry {
+	return messageEntry("assistant", [{ type: "toolCall", id, name: "ask", arguments: { html } }], index);
 }
 
 function askResult(id: string, text: string, details: unknown, index: number, isError = false): SessionEntry {
@@ -27,14 +27,23 @@ function askResult(id: string, text: string, details: unknown, index: number, is
 	});
 }
 
-const tapQuestion = {
-	id: "tap",
-	question: "May I turn on the Allow computer use switch with an adb tap?",
-	options: [
-		{ label: "Allow", description: "Turn the switch off again after the test." },
-		{ label: "Do not run" },
-	],
-};
+const consentForm = `<form>
+	<p>The last commit has the wrong author.</p>
+	<pre>git commit --amend --reset-author</pre>
+	<fieldset><legend>Amend the commit author?</legend>
+		<label><input type="radio" name="amend" value="yes" checked> Amend it</label>
+		<label><input type="radio" name="amend" value="no"> Leave it</label>
+	</fieldset>
+	<fieldset><legend>Run eight real-AI test calls?</legend>
+		<label><input type="radio" name="calls" value="yes"> Run them</label>
+		<label><input type="radio" name="calls" value="no" checked> Do not run</label>
+	</fieldset>
+</form>`;
+
+const consentAnswers = [
+	{ name: "amend", question: "Amend the commit author?", answer: "Amend it" },
+	{ name: "calls", question: "Run eight real-AI test calls?", answer: "Run them" },
+];
 
 describe("buildJudgePrompt", () => {
 	it("includes the policy, transcript, command, and directory", () => {
@@ -144,74 +153,64 @@ describe("renderTranscript", () => {
 		assert.equal(renderTranscript([messageEntry("toolResult", "output", 0)]), "");
 	});
 
-	it("shows an answered ask as the question the user saw and the user's choice", () => {
+	it("shows an answered form as the text the user saw, then each field's answer", () => {
 		const transcript = renderTranscript([
-			askCall("call-1", [tapQuestion], 0),
-			askResult(
-				"call-1",
-				"User selected: Allow",
-				{
-					question: tapQuestion.question,
-					options: ["Allow", "Do not run"],
-					multi: false,
-					selectedOptions: ["Allow"],
-				},
-				1,
-			),
+			askCall("call-1", consentForm, 0),
+			askResult("call-1", 'User answers:\n{"amend":"yes","calls":"yes"}', { answers: consentAnswers }, 1),
 		]);
-		assert.equal(
-			transcript,
-			[
-				"agent: [calls ask]",
-				'agent asked the user: [tap] May I turn on the Allow computer use switch with an adb tap? Options: "Allow" (Turn the switch off again after the test.); "Do not run"',
-				'user answered: [tap] chose "Allow"',
-			].join("\n"),
+		const lines = transcript.split("\n");
+		assert.equal(lines.length, 4);
+		assert.equal(lines[0], "agent: [calls ask]");
+		// The context block names what is approved, so it must reach the judge.
+		assert.match(
+			lines[1],
+			/^agent asked the user: The last commit has the wrong author\. git commit --amend --reset-author Amend the commit author\? Amend it Leave it Run eight/,
 		);
+		assert.doesNotMatch(lines[1], /[<>]/);
+		assert.equal(lines[2], 'user answered: [amend] Amend the commit author? → "Amend it"');
+		assert.equal(lines[3], 'user answered: [calls] Run eight real-AI test calls? → "Run them"');
 	});
 
-	it("pairs each answer of a multi-question ask with its own question", () => {
+	it("does not present a timed-out form's preselected values as the user's answers", () => {
 		const transcript = renderTranscript([
-			askCall(
-				"call-1",
-				[tapQuestion, { id: "keep", question: "Keep the accessibility service on?", options: [{ label: "Keep" }] }],
-				0,
-			),
-			askResult(
-				"call-1",
-				"User answers: ...",
-				{
-					results: [
-						{ id: "tap", question: tapQuestion.question, options: ["Allow", "Do not run"], multi: false, selectedOptions: ["Do not run"] },
-						{ id: "keep", question: "Keep the accessibility service on?", options: ["Keep"], multi: false, selectedOptions: [], customInput: "only until tomorrow" },
-					],
-				},
-				1,
-			),
+			askCall("call-1", consentForm, 0),
+			askResult("call-1", "No answer before the timeout", { answers: consentAnswers, timedOut: true }, 1),
 		]);
-		assert.match(transcript, /\nagent asked the user: \[tap\] May I turn on .*\nuser answered: \[tap\] chose "Do not run"\n/);
-		assert.match(transcript, /\nagent asked the user: \[keep\] Keep the accessibility .*\nuser answered: \[keep\] wrote "only until tomorrow"$/);
-	});
-
-	it("does not present a timed-out auto-selection as the user's answer", () => {
-		const transcript = renderTranscript([
-			askCall("call-1", [tapQuestion], 0),
-			askResult(
-				"call-1",
-				"User selected: Allow (auto-selected after timeout)",
-				{ question: tapQuestion.question, options: ["Allow", "Do not run"], multi: false, selectedOptions: ["Allow"], timedOut: true },
-				1,
-			),
-		]);
+		assert.match(transcript, /^agent asked the user: /m);
 		assert.doesNotMatch(transcript, /^user answered:/m);
-		assert.match(transcript, /^context: \[tap\] the question timed out unanswered; "Allow" was auto-selected$/m);
+		assert.match(transcript, /^context: the form timed out unanswered/m);
 	});
 
-	it("renders no answer for a failed ask or a non-ask tool that returns ask-shaped details", () => {
-		const details = { question: tapQuestion.question, options: ["Allow"], multi: false, selectedOptions: ["Allow"] };
+	it("withholds password values, marks empty fields, and keeps notes on chosen options", () => {
+		const html = `<form>
+			<label>Deploy token <input name='token' type='password'></label>
+			<label>Anything else? <textarea name="extra"></textarea></label>
+			<fieldset><legend>Restart the service?</legend>
+				<label><input type="radio" name="restart" value="yes"> Restart</label>
+			</fieldset>
+		</form>`;
+		const details = {
+			answers: [
+				{ name: "token", question: "Deploy token", answer: "hunter2" },
+				{ name: "extra", question: "Anything else?", answer: "" },
+				{ name: "restart", question: "Restart the service?", answer: "Restart" },
+			],
+			notes: [{ name: "restart", question: "Restart the service?", option: "Restart", value: "yes", text: "staging only" }],
+		};
+		const transcript = renderTranscript([askCall("call-1", html, 0), askResult("call-1", "User answers:", details, 1)]);
+		assert.doesNotMatch(transcript, /hunter2/);
+		assert.match(transcript, /^user answered: \[token\] Deploy token → \(password, not shown\)$/m);
+		assert.match(transcript, /^user answered: \[extra\] Anything else\? → \(no answer\)$/m);
+		assert.match(transcript, /^user answered: \[restart\] Restart the service\? → "Restart"; note on "Restart": "staging only"$/m);
+	});
+
+	it("renders no answer for a failed ask, an ask whose form is outside the window, or a non-ask tool", () => {
+		const details = { answers: consentAnswers };
 		const transcript = renderTranscript([
-			askCall("call-1", [tapQuestion], 0),
+			askCall("call-1", consentForm, 0),
 			askResult("call-1", "Ask input was cancelled", details, 1, true),
-			messageEntry("toolResult", [{ type: "text", text: "User selected: Allow" }], 2, {
+			askResult("call-0", "User answers:", details, 2),
+			messageEntry("toolResult", [{ type: "text", text: "User answers:" }], 3, {
 				toolCallId: "call-2",
 				toolName: "bash",
 				details,

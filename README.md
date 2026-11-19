@@ -117,15 +117,16 @@ With `judge = true`, a command that needs approval is sent to `judgeModel`
 instead of to you. The prompt is adapted from Codex's Guardian reviewer
 (`core/assets/guardian/policy_template.md`). The model sees the command, the
 working directory, the security policy, and a digest of the last 60 session
-entries: your messages, the agent's text, the commands it ran, the questions
-the agent asked you with the `ask` tool and your answers, and the commands this
-plugin already blocked with the reason. Other tool output is left out.
+entries: your messages, the agent's text, the commands it ran, the forms the
+agent showed you with the `ask` tool and your answers (password fields are
+withheld), and the commands this plugin already blocked with the reason. Other
+tool output is left out.
 
-Choosing an approving option in an `ask` dialog counts as your authorization
-for what that question described, so the agent can re-run a denied command
-after asking you. Cancelling, declining, or letting the dialog time out does
-not. The model answers with a risk level and how clearly you authorized the
-action:
+Choosing an approving option in an `ask` form counts as your authorization for
+what that form described, so the agent can re-run a denied command after asking
+you. Cancelling, declining, or letting the form time out does not. Answers are
+read from the HTML-form `ask` of omp 18.18.3 and later. The model answers with
+a risk level and how clearly you authorized the action:
 
 ```json
 {"outcome":"deny","risk_level":"high","user_authorization":"low","rationale":"Deletes the production namespace, which the user did not ask for."}

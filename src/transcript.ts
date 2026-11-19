@@ -32,23 +32,10 @@ export interface BlockEntryData {
 	reason: string;
 }
 
-/** One question of an `ask` call, as its dialog showed it. */
-interface AskQuestion {
-	id: string | undefined;
-	question: string;
-	options: { label: string; description: string | undefined }[];
-}
-
-/** The response to one `ask` question, from the tool result's `details`. */
-interface AskAnswer {
-	id: string | undefined;
-	question: string;
-	options: string[];
-	selected: string[];
-	multi: boolean;
-	customInput: string | undefined;
-	note: string | undefined;
-	timedOut: boolean;
+/** An `ask` call's form: its text as the user read it, and its password fields. */
+interface AskForm {
+	text: string;
+	passwords: Set<string>;
 }
 
 function clip(value: string, limit: number): string {
@@ -64,10 +51,6 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 
 function asString(value: unknown): string | undefined {
 	return typeof value === "string" ? value : undefined;
-}
-
-function asStrings(value: unknown): string[] {
-	return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
 function messageText(content: unknown): string {
@@ -101,95 +84,69 @@ function assistantLine(content: unknown): string {
 	return parts.join(" ");
 }
 
-/** Remember the questions of every `ask` call so its result can show them. */
-function collectAskCalls(content: unknown, askCalls: Map<string, AskQuestion[]>): void {
+/** Value of attribute `name` in one HTML start tag. */
+function attribute(tag: string, name: string): string | undefined {
+	const match = new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i").exec(tag);
+	return match === null ? undefined : (match[1] ?? match[2] ?? match[3]);
+}
+
+/** Remember the form of every `ask` call so its result can show it. */
+function collectAskCalls(content: unknown, askCalls: Map<string, AskForm>): void {
 	if (!Array.isArray(content)) return;
 	for (const block of content) {
 		const call = asRecord(block);
 		if (call?.type !== "toolCall" || call.name !== "ask" || typeof call.id !== "string") continue;
-		const questions = asRecord(call.arguments ?? call.input)?.questions;
-		const parsed: AskQuestion[] = [];
-		for (const item of Array.isArray(questions) ? questions : []) {
-			const record = asRecord(item);
-			const question = asString(record?.question);
-			if (record === undefined || question === undefined) continue;
-			const options = Array.isArray(record.options) ? record.options : [];
-			parsed.push({
-				id: asString(record.id),
-				question,
-				options: options.flatMap(option => {
-					const label = asString(asRecord(option)?.label);
-					return label === undefined ? [] : [{ label, description: asString(asRecord(option)?.description) }];
-				}),
-			});
+		const html = asString(asRecord(call.arguments ?? call.input)?.html);
+		if (html === undefined) continue;
+		const passwords = new Set<string>();
+		for (const [tag] of html.matchAll(/<input\b[^>]*>/gi)) {
+			const name = attribute(tag, "name");
+			if (name !== undefined && attribute(tag, "type")?.toLowerCase() === "password") passwords.add(name);
 		}
-		askCalls.set(call.id, parsed);
+		// Dropping the markup keeps the labels, options, and context blocks the user read.
+		const text = html.replace(/<!--[\s\S]*?-->/g, " ").replace(/<\/?[a-z][^>]*>/gi, " ");
+		askCalls.set(call.id, { text, passwords });
 	}
 }
 
-function askAnswer(value: unknown, fallbackId: string | undefined): AskAnswer | undefined {
-	const record = asRecord(value);
+/** One field of `details.answers` as a `user answered:` line, with the notes left on its options. */
+function answerLine(item: unknown, form: AskForm, notes: readonly unknown[]): string | undefined {
+	const record = asRecord(item);
+	const name = asString(record?.name);
 	const question = asString(record?.question);
-	if (record === undefined || question === undefined) return undefined;
-	return {
-		id: asString(record.id) ?? fallbackId,
-		question,
-		options: asStrings(record.options),
-		selected: asStrings(record.selectedOptions),
-		multi: record.multi === true,
-		customInput: asString(record.customInput),
-		note: asString(record.note),
-		timedOut: record.timedOut === true,
-	};
-}
-
-/** The question line: the call's text and option descriptions, else what `details` kept. */
-function askedLine(answer: AskAnswer, asked: AskQuestion | undefined): string {
-	const tag = answer.id === undefined ? "" : `[${answer.id}] `;
-	const options =
-		asked?.options.map(option =>
-			option.description === undefined || option.description.length === 0
-				? JSON.stringify(option.label)
-				: `${JSON.stringify(option.label)} (${option.description})`,
-		) ?? answer.options.map(label => JSON.stringify(label));
-	const optionText = options.length === 0 ? "" : ` Options: ${options.join("; ")}`;
-	return `agent asked the user: ${clip(`${tag}${asked?.question ?? answer.question}${optionText}`, MAX_ASK_CHARS)}`;
-}
-
-function answerLine(answer: AskAnswer): string {
-	const tag = answer.id === undefined ? "" : `[${answer.id}] `;
-	const selected = answer.selected.map(label => JSON.stringify(label)).join(", ");
-	if (answer.timedOut) {
-		// The dialog picked this, not the user, so it must not read as an answer.
-		return `context: ${clip(`${tag}the question timed out unanswered; ${selected} was auto-selected`, MAX_TEXT_CHARS)}`;
+	const answer = asString(record?.answer);
+	if (name === undefined || question === undefined || answer === undefined) return undefined;
+	let shown = form.passwords.has(name)
+		? "(password, not shown)"
+		: answer.length === 0
+			? "(no answer)"
+			: JSON.stringify(clip(answer, MAX_TEXT_CHARS));
+	for (const entry of notes) {
+		const note = asRecord(entry);
+		const option = asString(note?.option);
+		const text = asString(note?.text);
+		if (asString(note?.name) !== name || option === undefined || text === undefined) continue;
+		shown += `; note on ${JSON.stringify(clip(option, MAX_TEXT_CHARS))}: ${JSON.stringify(clip(text, MAX_TEXT_CHARS))}`;
 	}
-	const parts: string[] = [];
-	if (selected.length > 0) parts.push(`chose ${selected}`);
-	if (answer.customInput !== undefined) parts.push(`wrote ${JSON.stringify(answer.customInput)}`);
-	if (parts.length === 0) parts.push(answer.multi ? "chose nothing" : "cancelled without answering");
-	if (answer.note !== undefined && answer.note.length > 0) parts.push(`note ${JSON.stringify(answer.note)}`);
-	return `user answered: ${clip(`${tag}${parts.join("; ")}`, MAX_TEXT_CHARS)}`;
+	return `user answered: [${clip(name, MAX_TEXT_CHARS)}] ${clip(question, MAX_TEXT_CHARS)} → ${shown}`;
 }
 
 /**
- * Each question of an `ask` result followed by its answer. `details` holds one
- * question at the top level or several under `results`; single-question
- * details carry no id, so the call's only question supplies it.
+ * The form of an `ask` call, then one line per field it submitted. Nothing
+ * when the call fell outside the window: without the form an answer loses the
+ * scope it approves, and password fields cannot be told apart.
  */
-function askLines(details: unknown, questions: readonly AskQuestion[]): string[] {
+function askLines(details: unknown, form: AskForm | undefined): string[] {
 	const record = asRecord(details);
-	if (record === undefined) return [];
-	if (record.chatRedirect === true) return ["user answered: declined to answer and chose to discuss it in chat"];
-	const fallbackId = questions.length === 1 ? questions[0]?.id : undefined;
-	const answers = (Array.isArray(record.results) ? record.results : [record]).flatMap(
-		item => askAnswer(item, fallbackId) ?? [],
-	);
-	return answers.flatMap(answer => {
-		const asked =
-			questions.find(question => question.id !== undefined && question.id === answer.id) ??
-			(questions.length === 1 ? questions[0] : undefined);
-		return [askedLine(answer, asked), answerLine(answer)];
-	});
+	const answers = record?.answers;
+	// No answers: the form had no named controls and was never shown.
+	if (form === undefined || record === undefined || !Array.isArray(answers) || answers.length === 0) return [];
+	const asked = `agent asked the user: ${clip(form.text, MAX_ASK_CHARS)}`;
+	if (record.timedOut === true) {
+		return [asked, "context: the form timed out unanswered; its preselected values were submitted"];
+	}
+	const notes = Array.isArray(record.notes) ? record.notes : [];
+	return [asked, ...answers.flatMap(item => answerLine(item, form, notes) ?? [])];
 }
 
 /**
@@ -198,7 +155,7 @@ function askLines(details: unknown, questions: readonly AskQuestion[]): string[]
  * shrinking until at least the most recent entry fits.
  *
  * Tool output stays out, except an `ask` result: it is the user's own answer,
- * rendered as `user answered:` after the question it answers. A call this
+ * rendered as the form's text and a `user answered:` line per field. A call this
  * plugin blocked gets a `context:` line at its tool result, built from the
  * plugin's own block entry rather than the result text, so command output
  * cannot pose as a block. Whitespace is collapsed inside every line, so no
@@ -206,7 +163,7 @@ function askLines(details: unknown, questions: readonly AskQuestion[]): string[]
  */
 export function renderTranscript(entries: readonly SessionEntry[]): string {
 	const lines: string[] = [];
-	const askCalls = new Map<string, AskQuestion[]>();
+	const askCalls = new Map<string, AskForm>();
 	/** Rendered block lines by tool call id, waiting for that call's result. */
 	const blocks = new Map<string, string>();
 	for (const entry of entries.slice(-MAX_ENTRIES)) {
@@ -229,9 +186,8 @@ export function renderTranscript(entries: readonly SessionEntry[]): string {
 			} else if (message.role === "toolResult") {
 				const block = message.toolCallId === undefined ? undefined : blocks.get(message.toolCallId);
 				if (block !== undefined) lines.push(block);
-				else if (message.toolName === "ask" && message.isError !== true) {
-					const questions = message.toolCallId === undefined ? undefined : askCalls.get(message.toolCallId);
-					lines.push(...askLines(message.details, questions ?? []));
+				else if (message.toolName === "ask" && message.isError !== true && message.toolCallId !== undefined) {
+					lines.push(...askLines(message.details, askCalls.get(message.toolCallId)));
 				}
 			}
 		} else if (entry.type === "custom" && entry.customType === BLOCK_ENTRY_TYPE) {
