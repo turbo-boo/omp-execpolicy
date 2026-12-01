@@ -119,19 +119,30 @@ for a starting policy.
 ## The reviewer
 
 With `judge = true`, a command that needs approval is sent to `judgeModel`
-instead of to you. The prompt is adapted from Codex's Guardian reviewer
-(`core/assets/guardian/policy_template.md`). The model sees the command, the
-working directory, the security policy, and a digest of the last 60 session
-entries: your messages, the agent's text, the commands it ran, the forms the
-agent showed you with the `ask` tool and your answers (password fields are
-withheld), and the commands this plugin already blocked with the reason. Other
-tool output is left out.
+instead of to you. The prompt and the default security policy follow Codex's
+Auto-review reviewer (`codex-rs/prompts/templates/guardian/policy_template.md`
+and `policy.md`), minus the parts about its sandbox and connectors. The model
+sees the command, the working directory, the security policy, and the last 60
+session entries as a transcript, as Codex's reviewer does:
 
-Choosing an approving option in an `ask` form counts as your authorization for
-what that form described, so the agent can re-run a denied command after asking
-you. Cancelling, declining, or letting the form time out does not. Answers are
-read from the HTML-form `ask` of omp 18.18.3 and later. The model answers with
-a risk level and how clearly you authorized the action:
+- your messages and the agent's text, up to 4,000 characters each and 32,000 in
+  all, newest first;
+- each tool call the agent made, and what each tool returned, up to 2,000
+  characters each and 10,000 in all, newest first, kept separate so long output
+  cannot push your messages out;
+- the forms the agent showed you with the `ask` tool and your answers (password
+  fields are withheld);
+- the commands this plugin already blocked, with the reason, and the ones you
+  approved with `/execpolicy approve`.
+
+Only your messages, your `ask` answers, and your `/execpolicy approve` choices
+count as authorization. The agent's text and tool output are evidence only, but
+a short reply such as "yes" or "push it" is read against the agent message it
+answers, so it approves what that message concretely proposed. Choosing an
+approving option in an `ask` form counts as authorization for what that form
+described; cancelling, declining, or letting the form time out does not.
+Answers are read from the HTML-form `ask` of omp 18.18.3 and later. The model
+answers with a risk level and how clearly you authorized the action:
 
 ```json
 {"outcome":"deny","risk_level":"high","user_authorization":"low","rationale":"Deletes the production namespace, which the user did not ask for."}
@@ -139,8 +150,19 @@ a risk level and how clearly you authorized the action:
 
 Unless your security policy says otherwise, `low` and `medium` risk are
 allowed, `high` is allowed only with at least `medium` authorization and a
-narrow scope, and `critical` is denied. A denial blocks the command and returns
-the rationale to the agent.
+narrow scope, and `critical` is denied. Re-approving a denied command after
+hearing its risk lifts a `high`-risk denial but not a `critical` one. The
+default policy treats a push to one verified feature branch of your own as
+`low` or `medium`, and a push to a default or protected branch as `high`.
+
+A denial blocks the command and tells the agent, as Codex does, not to reach
+the same result another way: it may continue only with a materially safer
+alternative or after you approve the command knowing its risk, and otherwise
+must stop and ask you. Three denials in a row stop the turn.
+
+To overrule a denial yourself, run `/execpolicy approve` and pick the command
+from the recent denials. That approves the exact command for one retry: the
+agent is told, and the retry is still reviewed, now with your approval in view.
 
 If the model returns no usable verdict, the plugin retries up to `judgeRetries`
 times (malformed or empty answers only; provider errors and timeouts are not
@@ -203,6 +225,7 @@ stop and ask you what to do instead. Esc counts as option 4.
 /execpolicy rules [filter]            Compiled prefix rules
 /execpolicy check <command>           JSON evaluation, as `codex execpolicy check` prints it
 /execpolicy explain <command>         Verdict, deciding layer, and what happens next
+/execpolicy approve                   Approve one recent review denial for one retry
 /execpolicy model [spec]              Show or set the judge model (not the session model)
 /execpolicy config list               Saved settings with descriptions
 /execpolicy config get <key>          Saved value of one setting
@@ -293,6 +316,11 @@ reviewer already allowed.
 - Only the `bash` tool is gated, so `network_rule` is not implemented.
 - A segment with no verdict does not block a "don't ask again" amendment;
   Codex requires every segment to become `allow`.
+- The reviewer is one model call and cannot run commands itself. Codex's
+  reviewer is an agent that can make read-only checks, such as looking up a
+  remote's owner before allowing a push.
+- Only the last 60 session entries are shown. Codex also keeps your earlier
+  instructions after its transcript window moves on.
 
 ## Development
 
