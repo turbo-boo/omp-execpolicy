@@ -148,12 +148,32 @@ answers with a risk level and how clearly you authorized the action:
 {"outcome":"deny","risk_level":"high","user_authorization":"low","rationale":"Deletes the production namespace, which the user did not ask for."}
 ```
 
-Unless your security policy says otherwise, `low` and `medium` risk are
-allowed, `high` is allowed only with at least `medium` authorization and a
-narrow scope, and `critical` is denied. Re-approving a denied command after
-hearing its risk lifts a `high`-risk denial but not a `critical` one. The
-default policy treats a push to one verified feature branch of your own as
-`low` or `medium`, and a push to a default or protected branch as `high`.
+The model only grades the command. What the grade leads to is fixed by the
+plugin, not by the model's own `outcome`:
+
+| Risk (median of the reviews) | What happens                                                                       |
+| ---------------------------- | ---------------------------------------------------------------------------------- |
+| `low`, `medium`              | Runs, unless most reviews denied it under a rule of the security policy.           |
+| `high`                       | You are asked in the approval dialog; blocked with no UI or `ask = never`.         |
+| `critical`                   | Blocked.                                                                           |
+
+So only you can authorize a `high`-risk command, however the model read your
+messages. The default policy treats a push to one verified feature branch of
+your own as `low` or `medium`, and a push to a default or protected branch as
+`high`.
+
+To give the same command the same answer every time:
+
+- Each command is reviewed `judgeVotes` times (default 3) in parallel. Risk
+  and authorization are the median of the answers, the stricter one on a tie,
+  and `allow` needs a majority. The review counts only when every vote answers.
+- Models that accept it are called with temperature 0. OpenAI's reasoning
+  models ignore it, so for them the votes do the steadying.
+- A command reviewed earlier in the session gets the same verdict again until
+  you send a message, answer an `ask` form, or use `/execpolicy approve`.
+  Changing `judgeModel`, `judgeVotes`, or the policy also starts a new review.
+- Set `judgeModel` to a concrete `provider/id`: a role alias such as `@smol`
+  follows whatever model you assign to that role.
 
 A denial blocks the command and tells the agent, as Codex does, not to reach
 the same result another way: it may continue only with a materially safer
@@ -161,8 +181,8 @@ alternative or after you approve the command knowing its risk, and otherwise
 must stop and ask you. Three denials in a row stop the turn.
 
 To overrule a denial yourself, run `/execpolicy approve` and pick the command
-from the recent denials. That approves the exact command for one retry: the
-agent is told, and the retry is still reviewed, now with your approval in view.
+from the recent denials (`critical` ones are not offered). The agent is told,
+and its next run of that exact command goes ahead once without another review.
 
 If the model returns no usable verdict, the plugin retries up to `judgeRetries`
 times (malformed or empty answers only; provider errors and timeouts are not
@@ -243,7 +263,7 @@ command: sudo rm -rf /tmp/x
 decision: prompt
 deciding layer: heuristics
 reason: Dangerous command (forced rm (rm -f / rm -rf)): sudo rm -rf /tmp/x
-next: reviewed by the judge (@smol)
+next: reviewed by the judge (@smol, 3 votes)
 
 evaluated segments:
 - sudo rm -rf /tmp/x → rm -rf /tmp/x
@@ -277,6 +297,7 @@ An environment variable, when set, overrides the saved value.
 | `judgeModel`     | `OMP_EXECPOLICY_JUDGE_MODEL`      | `@smol`                           | `provider/id`, bare id, or role alias.                      |
 | `judgeTimeoutMs` | `OMP_EXECPOLICY_JUDGE_TIMEOUT_MS` | `15000`                           | Review timeout (1000–600000).                               |
 | `judgeRetries`   | `OMP_EXECPOLICY_JUDGE_RETRIES`    | `1`                               | Retries after an empty or malformed review (0–3).           |
+| `judgeVotes`     | `OMP_EXECPOLICY_JUDGE_VOTES`      | `3`                               | Reviews per command, combined by median (1–7).              |
 | `judgeOnError`   | `OMP_EXECPOLICY_JUDGE_ON_ERROR`   | `ask`                             | `ask` or `allow` when the review fails.                     |
 | `judgePolicy`    | `OMP_EXECPOLICY_POLICY`           | bundled policy                    | Reviewer security policy: a file path or multi-line text.   |
 | `extraRuleFiles` | `OMP_EXECPOLICY_RULES`            | none                              | More `.rules` files, comma-separated.                       |
@@ -316,9 +337,13 @@ reviewer already allowed.
 - Only the `bash` tool is gated, so `network_rule` is not implemented.
 - A segment with no verdict does not block a "don't ask again" amendment;
   Codex requires every segment to become `allow`.
-- The reviewer is one model call and cannot run commands itself. Codex's
-  reviewer is an agent that can make read-only checks, such as looking up a
-  remote's owner before allowing a push.
+- The reviewer cannot run commands itself. Codex's reviewer is an agent that
+  can make read-only checks, such as looking up a remote's owner before
+  allowing a push.
+- Codex's reviewer decides `high`-risk commands itself; here they go to you,
+  and a retry approved with `/execpolicy approve` is not reviewed again.
+- Codex reviews each command once. Here it gets `judgeVotes` reviews, and a
+  repeat with nothing new from you gets the earlier verdict.
 - Only the last 60 session entries are shown. Codex also keeps your earlier
   instructions after its transcript window moves on.
 
