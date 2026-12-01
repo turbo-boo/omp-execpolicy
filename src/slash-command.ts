@@ -161,7 +161,7 @@ function formatExplain(state: EngineState, command: string, toolCommands: Readon
 	const next = {
 		run: "runs without approval",
 		block: "blocked",
-		review: `reviewed by the judge (${settings.judgeModel})`,
+		review: `reviewed by the judge (${settings.judgeModel}, ${settings.judgeVotes} ${settings.judgeVotes === 1 ? "vote" : "votes"})`,
 		ask: settings.ask === "never" ? "blocked (ask = never)" : "you are asked",
 		pass: "left to omp's own approval",
 	}[planGate(verdict, settings)];

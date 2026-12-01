@@ -1,14 +1,15 @@
 /**
  * Model reviewer ("command assessment"), after Codex's Guardian reviewer.
  *
- * Asks one model whether the command is risky and whether the user authorized
- * it. Provider errors, timeouts, and unreadable answers come back as
- * `{ ok: false }`; the caller decides what that means.
+ * Asks one model, `votes` times in parallel, whether the command is risky and
+ * whether the user authorized it, and combines the answers. Provider errors,
+ * timeouts, and unreadable answers come back as `{ ok: false }`; the caller
+ * decides what that means.
  */
 
 import type { Api, ApiKey, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { JUDGE_SYSTEM_PROMPT, buildJudgePrompt } from "./prompt.ts";
-import { parseVerdict, type JudgeErrorKind, type JudgeResult } from "./verdict.ts";
+import { combineVerdicts, parseVerdict, type JudgeErrorKind, type JudgeResult, type JudgeVerdict } from "./verdict.ts";
 
 export interface JudgeRequest {
 	command: string;
@@ -27,6 +28,8 @@ export interface JudgeDeps {
 	maxTokens?: number;
 	/** Number of extra attempts after a malformed/empty verdict. */
 	retries?: number;
+	/** Independent reviews combined into the verdict; defaults to 1. */
+	votes?: number;
 	/** Test seam; production lazily loads `completeSimple`. */
 	complete?: typeof import("@oh-my-pi/pi-ai").completeSimple;
 }
@@ -65,7 +68,10 @@ function repairInstruction(previous: JudgeResult): string {
 	].join("\n");
 }
 
-/** Ask the judge about one command. Never throws. */
+/**
+ * Ask the judge about one command. Never throws. A review counts only when
+ * every vote produced a verdict; otherwise the first failure is returned.
+ */
 export async function judgeCommand(request: JudgeRequest, deps: JudgeDeps): Promise<JudgeResult> {
 	const basePrompt = buildJudgePrompt({
 		command: request.command,
@@ -74,12 +80,30 @@ export async function judgeCommand(request: JudgeRequest, deps: JudgeDeps): Prom
 		...(request.policy === undefined ? {} : { policy: request.policy }),
 	});
 	const complete = deps.complete ?? (await import("@oh-my-pi/pi-ai")).completeSimple;
+	const votes = Math.max(1, Math.floor(deps.votes ?? 1));
+	const results = await Promise.all(
+		Array.from({ length: votes }, () => judgeOnce(basePrompt, complete, request.signal, deps)),
+	);
+	const verdicts: JudgeVerdict[] = [];
+	for (const result of results) {
+		if (!result.ok) return result;
+		verdicts.push(result.verdict);
+	}
+	return { ok: true, verdict: combineVerdicts(verdicts) };
+}
+
+async function judgeOnce(
+	basePrompt: string,
+	complete: NonNullable<JudgeDeps["complete"]>,
+	signal: AbortSignal | undefined,
+	deps: JudgeDeps,
+): Promise<JudgeResult> {
 	const requestedRetries = deps.retries ?? 0;
 	const retries = Number.isFinite(requestedRetries) ? Math.max(0, Math.floor(requestedRetries)) : 0;
 	let previous: JudgeResult | undefined;
 
 	for (let attempt = 0; attempt <= retries; attempt++) {
-		if (request.signal?.aborted) {
+		if (signal?.aborted) {
 			return { ok: false, kind: "timeout", error: "judge request aborted before a verdict was produced" };
 		}
 		const prompt = previous === undefined ? basePrompt : `${basePrompt}${repairInstruction(previous)}`;
@@ -94,8 +118,10 @@ export async function judgeCommand(request: JudgeRequest, deps: JudgeDeps): Prom
 					...(deps.apiKey === undefined ? {} : { apiKey: deps.apiKey }),
 					sessionId: deps.sessionId,
 					maxTokens: deps.maxTokens ?? DEFAULT_MAX_TOKENS,
+					// pi-ai drops it for models that reject sampling parameters.
+					temperature: 0,
 					disableReasoning: true,
-					...(request.signal === undefined ? {} : { signal: request.signal }),
+					...(signal === undefined ? {} : { signal }),
 				},
 			);
 			if (message.stopReason === "error") {
@@ -114,7 +140,7 @@ export async function judgeCommand(request: JudgeRequest, deps: JudgeDeps): Prom
 			if (previous.ok) return previous;
 			if (!isRetryable(previous.kind) || attempt === retries) return previous;
 		} catch (error) {
-			return classifyThrown(error, request.signal);
+			return classifyThrown(error, signal);
 		}
 	}
 

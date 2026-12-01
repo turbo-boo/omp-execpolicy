@@ -69,6 +69,14 @@
 				"max": 3,
 				"env": "OMP_EXECPOLICY_JUDGE_RETRIES"
 			},
+			"judgeVotes": {
+				"type": "number",
+				"description": "Reviews per command, run in parallel. The verdict takes their median risk and authorization; every review is a model call.",
+				"default": 3,
+				"min": 1,
+				"max": 7,
+				"env": "OMP_EXECPOLICY_JUDGE_VOTES"
+			},
 			"judgeOnError": {
 				"type": "enum",
 				"values": [

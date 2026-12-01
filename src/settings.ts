@@ -27,6 +27,8 @@ export interface PluginSettings {
 	judgeTimeoutMs: number;
 	/** Extra attempts after an empty or malformed review. */
 	judgeRetries: number;
+	/** Reviews per command, run in parallel and combined into one verdict. */
+	judgeVotes: number;
 	/** What happens when the reviewer returns no usable verdict. */
 	judgeOnError: "ask" | "allow";
 	/** Inline policy text, `@<path>` for a policy file, or `undefined` for the bundled policy. */
@@ -50,6 +52,7 @@ export const SETTING_ENV: Readonly<Record<SettingKey, string>> = {
 	judgeModel: "OMP_EXECPOLICY_JUDGE_MODEL",
 	judgeTimeoutMs: "OMP_EXECPOLICY_JUDGE_TIMEOUT_MS",
 	judgeRetries: "OMP_EXECPOLICY_JUDGE_RETRIES",
+	judgeVotes: "OMP_EXECPOLICY_JUDGE_VOTES",
 	judgeOnError: "OMP_EXECPOLICY_JUDGE_ON_ERROR",
 	judgePolicy: "OMP_EXECPOLICY_POLICY",
 	extraRuleFiles: "OMP_EXECPOLICY_RULES",
@@ -76,6 +79,7 @@ export const SETTING_CHOICES: Readonly<Partial<Record<SettingKey, readonly strin
 
 const JUDGE_TIMEOUT_RANGE = { min: 1_000, max: 600_000 };
 const JUDGE_RETRIES_RANGE = { min: 0, max: 3 };
+const JUDGE_VOTES_RANGE = { min: 1, max: 7 };
 
 type Parse<T> = (value: unknown) => T | undefined;
 
@@ -162,6 +166,7 @@ export function resolveSettings(persisted: Record<string, unknown> | undefined, 
 		judgeModel: read("judgeModel", nonEmptyString) ?? "@smol",
 		judgeTimeoutMs: read("judgeTimeoutMs", parseInteger(JUDGE_TIMEOUT_RANGE)) ?? 15_000,
 		judgeRetries: read("judgeRetries", parseInteger(JUDGE_RETRIES_RANGE)) ?? 1,
+		judgeVotes: read("judgeVotes", parseInteger(JUDGE_VOTES_RANGE)) ?? 3,
 		judgeOnError: read("judgeOnError", parseEnum(ON_ERROR_VALUES)) ?? "ask",
 		judgePolicy: read("judgePolicy", parsePolicy),
 		extraRuleFiles: read("extraRuleFiles", parsePathList) ?? [],

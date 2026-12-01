@@ -164,7 +164,7 @@ describe("/execpolicy explain", () => {
 	it("says who answers a command no layer decided", async () => {
 		const reviewed = await harness(stateFor(RULES, { unmatched: undefined }))("explain cargo build");
 		assert.match(reviewed, /decision: \(none\)/);
-		assert.match(reviewed, /next: reviewed by the judge \(@smol\)/);
+		assert.match(reviewed, /next: reviewed by the judge \(@smol, 3 votes\)/);
 		const passed = await harness(stateFor(RULES, { unmatched: undefined, judge: false }))("explain cargo build");
 		assert.match(passed, /next: left to omp's own approval/);
 	});

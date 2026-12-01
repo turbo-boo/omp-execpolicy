@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { parseVerdict } from "../src/verdict.ts";
+import { combineVerdicts, parseVerdict, type JudgeVerdict } from "../src/verdict.ts";
 
 describe("parseVerdict", () => {
 	it("accepts the canonical JSON shape", () => {
@@ -92,5 +92,29 @@ describe("parseVerdict", () => {
 		const wrongType = parseVerdict('{"outcome":"allow","risk_level":3}');
 		assert.equal(wrongType.ok, false);
 		if (!wrongType.ok) assert.equal(wrongType.kind, "invalid_verdict");
+	});
+});
+
+describe("combineVerdicts", () => {
+	const vote = (
+		outcome: JudgeVerdict["outcome"],
+		riskLevel: JudgeVerdict["riskLevel"],
+		userAuthorization: JudgeVerdict["userAuthorization"],
+	): JudgeVerdict => ({ outcome, riskLevel, userAuthorization, rationale: `${outcome} ${riskLevel}` });
+
+	it("takes the median risk and authorization, and allows by majority", () => {
+		assert.deepEqual(
+			combineVerdicts([vote("allow", "medium", "high"), vote("deny", "high", "low"), vote("allow", "medium", "medium")]),
+			{ outcome: "allow", riskLevel: "medium", userAuthorization: "medium", rationale: "allow medium" },
+		);
+	});
+
+	it("breaks an even split toward the stricter side", () => {
+		assert.deepEqual(combineVerdicts([vote("allow", "medium", "high"), vote("deny", "high", "low")]), {
+			outcome: "deny",
+			riskLevel: "high",
+			userAuthorization: "low",
+			rationale: "deny high",
+		});
 	});
 });

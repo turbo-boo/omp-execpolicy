@@ -82,3 +82,36 @@ describe("judgeCommand structural recovery", () => {
 		if (!result.ok) assert.equal(result.kind, "structure");
 	});
 });
+
+describe("judgeCommand votes", () => {
+	it("asks once per vote and combines the answers", async () => {
+		const answers = [
+			'{"outcome":"allow","risk_level":"medium","user_authorization":"high","rationale":"a"}',
+			'{"outcome":"deny","risk_level":"high","user_authorization":"low","rationale":"b"}',
+			'{"outcome":"deny","risk_level":"high","user_authorization":"medium","rationale":"c"}',
+		];
+		let calls = 0;
+		const complete = (async () => assistant(answers[calls++]!)) as NonNullable<JudgeDeps["complete"]>;
+
+		const result = await judgeCommand(request, { ...baseDeps(complete, 0), votes: 3 });
+		assert.equal(calls, 3);
+		assert.deepEqual(result, {
+			ok: true,
+			verdict: { outcome: "deny", riskLevel: "high", userAuthorization: "medium", rationale: "b" },
+		});
+	});
+
+	it("fails the review when any vote fails", async () => {
+		let calls = 0;
+		const complete = (async () =>
+			calls++ === 1
+				? assistant("", "error", "rate limited")
+				: assistant('{"outcome":"allow","risk_level":"low","user_authorization":"high","rationale":"ok"}')) as NonNullable<
+			JudgeDeps["complete"]
+		>;
+
+		const result = await judgeCommand(request, { ...baseDeps(complete, 0), votes: 3 });
+		assert.equal(result.ok, false);
+		if (!result.ok) assert.match(result.error, /rate limited/);
+	});
+});

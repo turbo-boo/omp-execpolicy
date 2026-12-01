@@ -25,6 +25,7 @@ describe("resolveSettings", () => {
 		assert.equal(config.judge, true);
 		assert.equal(config.judgeModel, "@smol");
 		assert.equal(config.judgeRetries, 1);
+		assert.equal(config.judgeVotes, 3);
 		assert.equal(config.amendRules, false);
 	});
 

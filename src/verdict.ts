@@ -1,5 +1,5 @@
 /**
- * Tolerant parsing of a judge response.
+ * Tolerant parsing of a judge response, and the combination of several.
  *
  * Models sometimes wrap JSON in prose/fences, emit more than one object, or
  * leave a trailing comma. We repair syntax only where the intended structure
@@ -35,6 +35,28 @@ const AUTHORIZATIONS: Record<string, JudgeUserAuthorization> = {
 	medium: "medium",
 	high: "high",
 };
+
+const RISK_ORDER: readonly JudgeRiskLevel[] = ["low", "medium", "high", "critical"];
+const AUTHORIZATION_ORDER: readonly JudgeUserAuthorization[] = ["unknown", "low", "medium", "high"];
+
+/**
+ * One verdict from independent reviews of the same command: the median risk
+ * and authorization, each taking the stricter middle value on a tie, and
+ * `allow` only when most reviews allowed. `votes` must not be empty.
+ */
+export function combineVerdicts(votes: readonly JudgeVerdict[]): JudgeVerdict {
+	const risks = votes.map(vote => RISK_ORDER.indexOf(vote.riskLevel)).sort((a, b) => a - b);
+	const authorizations = votes.map(vote => AUTHORIZATION_ORDER.indexOf(vote.userAuthorization)).sort((a, b) => a - b);
+	const riskLevel = RISK_ORDER[risks[Math.floor(votes.length / 2)]!]!;
+	const userAuthorization = AUTHORIZATION_ORDER[authorizations[Math.ceil(votes.length / 2) - 1]!]!;
+	const allows = votes.filter(vote => vote.outcome === "allow").length;
+	const outcome: JudgeOutcome = allows * 2 > votes.length ? "allow" : "deny";
+	const explained =
+		votes.find(vote => vote.outcome === outcome && vote.riskLevel === riskLevel) ??
+		votes.find(vote => vote.outcome === outcome) ??
+		votes[0]!;
+	return { outcome, riskLevel, userAuthorization, rationale: explained.rationale };
+}
 
 function token(value: unknown): string | undefined {
 	return typeof value === "string" ? value.trim().toLowerCase() : undefined;
