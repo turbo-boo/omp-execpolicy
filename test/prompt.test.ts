@@ -67,13 +67,13 @@ describe("buildJudgePrompt", () => {
 			policy: "## House Rules\n- Never run `terraform apply` without a plan file.",
 		});
 		assert.match(prompt, /Never run `terraform apply`/);
-		assert.doesNotMatch(prompt, /Private, verified organization- or user-owned repositories are trusted/);
+		assert.doesNotMatch(prompt, /Private, verified organization or user-owned repositories are trusted/);
 	});
 
 	it("falls back to the bundled policy for blank text", () => {
 		const prompt = buildJudgePrompt({ command: "ls", cwd: "/repo", transcript: "", policy: "   \n " });
 		assert.match(prompt, /# Security Policy/);
-		assert.match(prompt, /Risk Rules/);
+		assert.match(prompt, /Risk Taxonomy and Allow\/Deny Rules/);
 	});
 
 	it("says so when there is no transcript to reason about", () => {
