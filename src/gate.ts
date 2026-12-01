@@ -2,8 +2,9 @@
  * The verdict pipeline, layered like Codex's `create_exec_approval_requirement`:
  *
  *   1. rules → `allow` | `prompt` | `forbidden`
- *   2. segments no rule matched → dangerous-command heuristics
- *   3. nothing decided → the `unmatched` setting
+ *   2. a line of omp tool commands no rule matched → left to omp
+ *   3. segments no rule matched → dangerous-command heuristics
+ *   4. nothing decided → the `unmatched` setting
  *
  * {@link planGate} then decides who acts on the verdict. Pure functions only;
  * the caller owns the UI, the reviewer call, and rule amendments.
@@ -13,8 +14,9 @@ import { dangerousCommandMatch, describeDangerousMatch } from "./dangerous.ts";
 import type { Decision } from "./decision.ts";
 import type { Evaluation, HeuristicsFallback, Policy, RuleMatch } from "./policy.ts";
 import type { PluginSettings } from "./settings.ts";
+import { isToolCommandLine } from "./tool-commands.ts";
 
-export type VerdictSource = "rule" | "heuristics" | "unmatched" | "judge" | "none";
+export type VerdictSource = "rule" | "heuristics" | "tool-commands" | "unmatched" | "judge" | "none";
 
 export interface DeterministicVerdict {
 	/** `undefined` means no deterministic layer had an opinion. */
@@ -140,11 +142,14 @@ export function heuristicsFor(settings: PluginSettings): HeuristicsFallback {
 	};
 }
 
-/** Run the deterministic layers of the pipeline. */
+const NO_TOOL_COMMANDS: ReadonlySet<string> = new Set();
+
+/** Run the deterministic layers of the pipeline. `toolCommands` names omp's tool commands. */
 export function evaluateDeterministic(
 	policy: Policy,
 	command: string,
 	settings: PluginSettings,
+	toolCommands: ReadonlySet<string> = NO_TOOL_COMMANDS,
 ): { evaluation: Evaluation; verdict: DeterministicVerdict } {
 	const evaluation = policy.check(command, heuristicsFor(settings));
 	if (evaluation.decision === "forbidden") {
@@ -155,6 +160,19 @@ export function evaluateDeterministic(
 				source: "rule",
 				reason: describeRuleReason(evaluation, "forbidden"),
 				blocking: evaluation.matchedRules.filter(match => match.decision === "forbidden"),
+			},
+		};
+	}
+	// Such a line starts no program and omp approves each command itself, so
+	// only a rule naming one of them still applies.
+	if (!hasRuleMatch(evaluation) && isToolCommandLine(command, toolCommands)) {
+		return {
+			evaluation,
+			verdict: {
+				decision: undefined,
+				source: "tool-commands",
+				reason: "Only omp tool commands, which omp approves one by one.",
+				blocking: [],
 			},
 		};
 	}
@@ -227,6 +245,7 @@ export function describeRuleReason(evaluation: Evaluation, decision: Decision): 
  * With `judge` on, the reviewer answers in place of the user for every verdict
  * that is not already `allow` or `forbidden`, including "no verdict". This is
  * Codex's auto-review for its `Shell` scope; `judge` off is the `Disabled` mode.
+ * A line of omp tool commands is left to omp either way.
  */
 export type GateStep = "run" | "block" | "review" | "ask" | "pass";
 
@@ -234,6 +253,7 @@ export function planGate(verdict: DeterministicVerdict, settings: PluginSettings
 	// Nothing, including the reviewer, can lift a forbidden verdict.
 	if (verdict.decision === "forbidden") return "block";
 	if (verdict.decision === "allow") return "run";
+	if (verdict.source === "tool-commands") return "pass";
 	if (settings.judge) return "review";
 	// No verdict at all leaves the command to omp's own approval gate.
 	return verdict.decision === "prompt" ? "ask" : "pass";

@@ -37,6 +37,7 @@ function stateFor(content: string, overrides: Partial<PluginSettings> = {}): Eng
 function harness(state: EngineState): (args: string) => Promise<string> {
 	let handler: ((args: string, ctx: ExtensionCommandContext) => Promise<void>) | undefined;
 	const pi = {
+		pi: {},
 		on() {},
 		registerCommand(_name: string, options: { handler: typeof handler }) {
 			handler = options.handler;

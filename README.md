@@ -42,11 +42,16 @@ Each command then gets a verdict, and the strictest one across the line wins
 (`allow` < `prompt` < `forbidden`):
 
 1. **Rules.** The matching `prefix_rule` decides.
-2. **Heuristics.** If no rule matched, a forced `rm` (`rm -f`, `rm -rf`, also
+2. **omp tool commands.** A line made only of commands omp runs as tools
+   (`retain …`, `lsp …`), joined by `;`, `&&`, `||`, or `|` and free of
+   redirection, `$`, and backticks, starts no program. Unless a rule matches
+   it, it is left to omp, which approves each command as it does a direct tool
+   call.
+3. **Heuristics.** If no rule matched, a forced `rm` (`rm -f`, `rm -rf`, also
    inside `trap` actions) gets `prompt`. A command nested more than 8 levels
    deep, or with an unterminated quote, cannot be analysed; rules never match
    it and it also gets `prompt`. With `ask = "never"` these become `forbidden`.
-3. **Unmatched.** If nothing decided the line, the `unmatched` setting applies:
+4. **Unmatched.** If nothing decided the line, the `unmatched` setting applies:
    `prompt` (default), `allow`, or `none` for no verdict.
 
 What happens next:

@@ -132,6 +132,22 @@ describe("evaluateDeterministic", () => {
 		const { verdict } = evaluateDeterministic(policy(), "git status && git reset --hard HEAD~1", settings());
 		assert.equal(verdict.decision, "forbidden");
 	});
+
+	it("leaves a line of omp tool commands to omp unless a rule names one", () => {
+		const tools = new Set(["retain", "github"]);
+		const line = evaluateDeterministic(policy(), "retain --items '[]'", settings(), tools).verdict;
+		assert.equal(line.source, "tool-commands");
+		assert.equal(planGate(line, settings({ judge: true })), "pass");
+		const ruled = evaluateDeterministic(
+			policy(`prefix_rule(pattern = ["github"], decision = "prompt")`),
+			"github pr merge 1",
+			settings(),
+			tools,
+		).verdict;
+		assert.equal(planGate(ruled, settings({ judge: true })), "review");
+		const mixed = evaluateDeterministic(policy(), "retain x && cargo publish", settings(), tools).verdict;
+		assert.equal(planGate(mixed, settings({ judge: true })), "review");
+	});
 });
 
 describe("planGate", () => {

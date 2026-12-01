@@ -25,6 +25,7 @@ import { renderAllowAmendment } from "./rules.ts";
 import { registerExecpolicyCommand } from "./slash-command.ts";
 import type { EngineState } from "./state.ts";
 import { Engine } from "./store.ts";
+import { toolCommandNames } from "./tool-commands.ts";
 import { BLOCK_ENTRY_TYPE, renderTranscript, type BlockEntryData } from "./transcript.ts";
 
 // Labels and order follow Codex's exec-approval dialog, with "the agent" in
@@ -99,7 +100,7 @@ export default function execPolicyExtension(pi: ExtensionAPI): void {
 		}
 		if (!state.settings.enabled) return;
 
-		const { evaluation, verdict } = evaluateDeterministic(state.policy, command, state.settings);
+		const { evaluation, verdict } = evaluateDeterministic(state.policy, command, state.settings, toolCommandNames(pi));
 		const call: PendingCall = { ctx, command, state, evaluation };
 		switch (planGate(verdict, state.settings)) {
 			case "block":

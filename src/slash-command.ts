@@ -20,6 +20,7 @@ import {
 	type SettingKey,
 } from "./settings.ts";
 import type { EngineState, LoadState } from "./state.ts";
+import { toolCommandNames } from "./tool-commands.ts";
 
 const OUTPUT_WIDGET = "execpolicy-output";
 
@@ -147,9 +148,9 @@ function formatCheck(state: EngineState, command: string): string {
 	return JSON.stringify(evaluationToJson(evaluation), null, 2);
 }
 
-function formatExplain(state: EngineState, command: string): string {
+function formatExplain(state: EngineState, command: string, toolCommands: ReadonlySet<string>): string {
 	const { settings } = state;
-	const { evaluation, verdict } = evaluateDeterministic(state.policy, command, settings);
+	const { evaluation, verdict } = evaluateDeterministic(state.policy, command, settings, toolCommands);
 	const next = {
 		run: "runs without approval",
 		block: "blocked",
@@ -351,7 +352,9 @@ export function registerExecpolicyCommand(pi: ExtensionAPI, loadState: LoadState
 			case "check":
 				return rest.length === 0 ? "Usage: /execpolicy check <command>" : formatCheck(await loadState(ctx.cwd), rest);
 			case "explain":
-				return rest.length === 0 ? "Usage: /execpolicy explain <command>" : formatExplain(await loadState(ctx.cwd), rest);
+				return rest.length === 0
+					? "Usage: /execpolicy explain <command>"
+					: formatExplain(await loadState(ctx.cwd), rest, toolCommandNames(pi));
 			case "model":
 				return judgeModelCommand(pi, ctx, loadState, rest);
 			case "config":
