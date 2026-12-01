@@ -36,6 +36,14 @@ const APPROVE_SESSION = "Yes, and don't ask again for this command in this sessi
 const DECLINE = "No, continue without running it";
 const CANCEL = "No, and tell the agent what to do differently";
 
+/** Codex's instruction to the agent after a review denial. */
+const REJECTION_INSTRUCTIONS =
+	"The agent must not attempt to achieve the same outcome via workaround, indirect execution, or policy circumvention. " +
+	"Proceed only with a materially safer alternative, or if the user explicitly approves the action after being informed of the risk. " +
+	"Otherwise, stop and request user input.";
+/** As in the Codex CLI, this many review denials in a row stop the turn. */
+const MAX_CONSECUTIVE_DENIALS = 3;
+
 /** A `bash` call waiting on the gate. */
 interface PendingCall {
 	ctx: ExtensionContext;
@@ -62,12 +70,21 @@ export default function execPolicyExtension(pi: ExtensionAPI): void {
 	const engine = new Engine(pi.pi.getAgentDir());
 	/** Commands approved with "don't ask again for this command in this session". */
 	const sessionApprovals = new Set<string>();
+	/** Blocks the reviewer produced; `/execpolicy approve` offers these. */
+	const reviewDenials = new WeakSet<ToolCallEventResult>();
+	/** Review denials in a row in this turn; any other review outcome resets it. */
+	let consecutiveDenials = 0;
 
 	registerExecpolicyCommand(pi, cwd => engine.state(cwd));
 
 	pi.on("session_start", () => {
 		sessionApprovals.clear();
+		consecutiveDenials = 0;
 		engine.invalidate();
+	});
+
+	pi.on("agent_start", () => {
+		consecutiveDenials = 0;
 	});
 
 	pi.on("tool_call", async (event, ctx): Promise<Outcome> => {
@@ -84,6 +101,7 @@ export default function execPolicyExtension(pi: ExtensionAPI): void {
 				toolCallId: event.toolCallId,
 				command,
 				reason: outcome.reason ?? "",
+				...(reviewDenials.has(outcome) ? { review: true } : {}),
 			});
 		}
 		return outcome;
@@ -198,6 +216,7 @@ export default function execPolicyExtension(pi: ExtensionAPI): void {
 		);
 		if (!result.ok) {
 			pi.logger.warn("execpolicy: review failed", { kind: result.kind, error: result.error });
+			consecutiveDenials = 0;
 			return reviewUnavailable(call, verdict, result.error);
 		}
 
@@ -205,15 +224,29 @@ export default function execPolicyExtension(pi: ExtensionAPI): void {
 		if (outcome === "allow") {
 			// Codex does not announce reviewer-approved commands either.
 			pi.logger.debug("execpolicy: review allowed command", { command, riskLevel, userAuthorization });
+			consecutiveDenials = 0;
 			return;
 		}
-		ctx.ui.notify(`execpolicy: review denied (${riskLevel} risk)`, "warning");
-		return block(
+		consecutiveDenials += 1;
+		const stop = consecutiveDenials >= MAX_CONSECUTIVE_DENIALS;
+		ctx.ui.notify(
+			stop
+				? `execpolicy: ${consecutiveDenials} commands in a row were denied by review, so the turn is stopped. /execpolicy approve allows one of them once.`
+				: `execpolicy: review denied (${riskLevel} risk). /execpolicy approve allows it once.`,
+			"warning",
+		);
+		const denial = block(
 			"Blocked by execution-policy review.",
 			`Risk: ${riskLevel}; user authorization: ${userAuthorization}.`,
 			rationale.length > 0 ? `Reason: ${rationale}` : undefined,
-			"If this command is genuinely intended, ask the user to confirm it explicitly.",
+			REJECTION_INSTRUCTIONS,
 		);
+		reviewDenials.add(denial);
+		if (stop) {
+			consecutiveDenials = 0;
+			ctx.abort();
+		}
+		return denial;
 	}
 
 	/**

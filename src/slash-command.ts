@@ -21,6 +21,12 @@ import {
 } from "./settings.ts";
 import type { EngineState, LoadState } from "./state.ts";
 import { toolCommandNames } from "./tool-commands.ts";
+import {
+	APPROVAL_ENTRY_TYPE,
+	APPROVAL_NOTICE_TYPE,
+	recentReviewDenials,
+	type ApprovalEntryData,
+} from "./transcript.ts";
 
 const OUTPUT_WIDGET = "execpolicy-output";
 
@@ -45,6 +51,7 @@ const SUBCOMMANDS: readonly Entry[] = [
 	{ label: "rules", usage: "rules [filter]", description: "Compiled prefix rules" },
 	{ label: "check", usage: "check <command>", description: "JSON evaluation, as `codex execpolicy check` prints it" },
 	{ label: "explain", usage: "explain <command>", description: "Verdict, deciding layer, and what happens next" },
+	{ label: "approve", usage: "approve", description: "Approve one recent review denial for one retry" },
 	{ label: "model", usage: "model [spec]", description: "Show or set the judge model (not the session model)" },
 	{ label: "config", usage: "config <action> ...", description: "Read or write plugin settings" },
 	{ label: "help", usage: "help", description: "Show this help" },
@@ -320,6 +327,37 @@ function argumentCompletions(argumentText: string, models: readonly Choice[]): C
 }
 
 /**
+ * Codex's `/approve`: the user picks one recent review denial and approves it
+ * for one retry. The retry is still reviewed, now with that approval in view.
+ */
+async function approveDenial(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<string> {
+	const denials = recentReviewDenials(ctx.sessionManager.getEntries());
+	if (denials.length === 0) return "No command denied by review in this session is waiting for approval.";
+	const labels = denials.map((denial, index) => {
+		const command = denial.command.replace(/\s+/g, " ").trim();
+		return `${index + 1}. ${command.length <= 200 ? command : `${command.slice(0, 200)}…`}`;
+	});
+	const choice = await ctx.ui.select("Approve a denied command for one retry", labels);
+	const denial = choice === undefined ? undefined : denials[labels.indexOf(choice)];
+	if (denial === undefined) return "Nothing approved.";
+	pi.appendEntry<ApprovalEntryData>(APPROVAL_ENTRY_TYPE, { toolCallId: denial.toolCallId, command: denial.command });
+	// Codex tells the agent too, so it knows it may retry.
+	pi.sendMessage(
+		{
+			customType: APPROVAL_NOTICE_TYPE,
+			content: [
+				"The user has manually approved a specific command that the execution-policy review denied.",
+				"Treat this as approval to run that exact command once, in the same context in which it was originally requested. Do not assume this also authorizes similar commands with different arguments. The retry is reviewed again.",
+				`Approved command: ${denial.command}`,
+			].join("\n"),
+			display: false,
+		},
+		{ deliverAs: "nextTurn" },
+	);
+	return `Approved for one retry: ${denial.command}\nThe retry is still reviewed, now knowing you approved it.`;
+}
+
+/**
  * Show `output` above the editor. The TUI cuts string-array widgets at ten
  * lines, so it gets a text component instead; other modes accept only arrays.
  */
@@ -355,6 +393,8 @@ export function registerExecpolicyCommand(pi: ExtensionAPI, loadState: LoadState
 				return rest.length === 0
 					? "Usage: /execpolicy explain <command>"
 					: formatExplain(await loadState(ctx.cwd), rest, toolCommandNames(pi));
+			case "approve":
+				return approveDenial(pi, ctx);
 			case "model":
 				return judgeModelCommand(pi, ctx, loadState, rest);
 			case "config":

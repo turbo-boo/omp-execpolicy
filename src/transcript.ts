@@ -1,22 +1,26 @@
 /**
  * Transcript digest for the model judge.
  *
- * Codex's Guardian reviewer sees a bounded transcript plus the planned action;
- * full session history is neither necessary nor affordable. This module renders
- * the trailing slice of the session into compact text: user turns, the agent's
- * short text, the commands already run, and the user's answers to `ask`
- * questions — enough to answer "did the user authorize this action?" without
- * dragging tool output into the prompt.
+ * Shaped like the compact transcript Codex's Auto-review reviewer sees: the
+ * user's messages, the agent's text, its tool calls, and what the tools
+ * returned, one `source: text` line each. Lines are kept newest first within
+ * two budgets, one for messages and one for tool output, so a long log cannot
+ * push the user's words out. The user's answers to `ask` forms and approvals
+ * from `/execpolicy approve` get trusted lines of their own.
  */
 
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 
 const MAX_ENTRIES = 60;
-const MAX_TEXT_CHARS = 600;
-/** An `ask` question bounds what its answer approves, so more of it is kept. */
-const MAX_ASK_CHARS = 2_000;
-const MAX_MESSAGE_CHARS = 12_000;
-const BASH_COMMAND_CHARS = 400;
+/** Codex keeps a message whole up to its per-entry budget, so a reply's context survives. */
+const MAX_MESSAGE_CHARS = 4_000;
+const MAX_MESSAGES_TOTAL = 32_000;
+const MAX_CALL_CHARS = 1_000;
+const MAX_OUTPUT_CHARS = 2_000;
+const MAX_OUTPUTS_TOTAL = 10_000;
+/** Codex records up to 10 recent denials per task for `/approve`. */
+const MAX_DENIALS = 10;
+const OMITTED = "context: earlier entries of the session are omitted";
 
 /**
  * Custom session entry the plugin appends when it blocks a `bash` call, so a
@@ -30,12 +34,32 @@ export interface BlockEntryData {
 	toolCallId: string;
 	command: string;
 	reason: string;
+	/** Set when the model reviewer denied the call, which `/execpolicy approve` can then override. */
+	review?: boolean;
 }
+
+/** Custom session entry `/execpolicy approve` appends: one denied command, approved for one retry. */
+export const APPROVAL_ENTRY_TYPE = "execpolicy-approval";
+
+export interface ApprovalEntryData {
+	/** The denied call this approval answers. */
+	toolCallId: string;
+	command: string;
+}
+
+/** The message telling the agent about an approval; the approval entry already reaches the judge. */
+export const APPROVAL_NOTICE_TYPE = "execpolicy-approval-notice";
 
 /** An `ask` call's form: its text as the user read it, and its password fields. */
 interface AskForm {
 	text: string;
 	passwords: Set<string>;
+}
+
+/** One transcript line; `output` lines draw on the tool-output budget, the rest on the message budget. */
+interface Line {
+	text: string;
+	output: boolean;
 }
 
 function clip(value: string, limit: number): string {
@@ -53,35 +77,54 @@ function asString(value: unknown): string | undefined {
 	return typeof value === "string" ? value : undefined;
 }
 
+function message(text: string): Line {
+	return { text, output: false };
+}
+
 function messageText(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
 	const parts: string[] = [];
 	for (const block of content) {
-		if (block === null || typeof block !== "object") continue;
-		const record = block as Record<string, unknown>;
-		if (record.type === "text" && typeof record.text === "string") parts.push(record.text);
+		const record = asRecord(block);
+		if (record?.type === "text" && typeof record.text === "string") parts.push(record.text);
 	}
 	return parts.join("\n");
 }
 
-function assistantLine(content: unknown): string {
-	if (!Array.isArray(content)) return "";
-	const parts: string[] = [];
+/** A tool call as the agent made it: a `bash` command, or the call's arguments. */
+function callLine(call: Record<string, unknown>): Line | undefined {
+	const name = asString(call.name);
+	if (name === undefined) return undefined;
+	// An `ask` form is shown with its answers, at the call's result.
+	if (name === "ask") return message("agent called ask");
+	const args = asRecord(call.arguments ?? call.input);
+	const command = asString(args?.command);
+	const detail = name === "bash" && command !== undefined ? command : args === undefined ? "" : JSON.stringify(args);
+	return message(detail.length === 0 ? `agent called ${name}` : `agent called ${name}: ${clip(detail, MAX_CALL_CHARS)}`);
+}
+
+/** The agent's text and each of its tool calls, in the order the message holds them. */
+function assistantLines(content: unknown): Line[] {
+	if (!Array.isArray(content)) return [];
+	const lines: Line[] = [];
+	let text: string[] = [];
+	const flush = (): void => {
+		const joined = text.join("\n").trim();
+		if (joined.length > 0) lines.push(message(`agent: ${clip(joined, MAX_MESSAGE_CHARS)}`));
+		text = [];
+	};
 	for (const block of content) {
-		if (block === null || typeof block !== "object") continue;
-		const record = block as Record<string, unknown>;
-		if (record.type === "text" && typeof record.text === "string") parts.push(record.text);
-		else if (record.type === "toolCall" && typeof record.name === "string") {
-			const args = record.arguments ?? record.input;
-			const command =
-				args !== null && typeof args === "object" && typeof (args as Record<string, unknown>).command === "string"
-					? ` ${JSON.stringify(clip((args as Record<string, unknown>).command as string, BASH_COMMAND_CHARS))}`
-					: "";
-			parts.push(`[calls ${record.name}${command}]`);
+		const record = asRecord(block);
+		if (record?.type === "text" && typeof record.text === "string") text.push(record.text);
+		else if (record?.type === "toolCall") {
+			flush();
+			const line = callLine(record);
+			if (line !== undefined) lines.push(line);
 		}
 	}
-	return parts.join(" ");
+	flush();
+	return lines;
 }
 
 /** Value of attribute `name` in one HTML start tag. */
@@ -120,15 +163,15 @@ function answerLine(item: unknown, form: AskForm, notes: readonly unknown[]): st
 		? "(password, not shown)"
 		: answer.length === 0
 			? "(no answer)"
-			: JSON.stringify(clip(answer, MAX_TEXT_CHARS));
+			: JSON.stringify(clip(answer, MAX_MESSAGE_CHARS));
 	for (const entry of notes) {
 		const note = asRecord(entry);
 		const option = asString(note?.option);
 		const text = asString(note?.text);
 		if (asString(note?.name) !== name || option === undefined || text === undefined) continue;
-		shown += `; note on ${JSON.stringify(clip(option, MAX_TEXT_CHARS))}: ${JSON.stringify(clip(text, MAX_TEXT_CHARS))}`;
+		shown += `; note on ${JSON.stringify(clip(option, MAX_MESSAGE_CHARS))}: ${JSON.stringify(clip(text, MAX_MESSAGE_CHARS))}`;
 	}
-	return `user answered: [${clip(name, MAX_TEXT_CHARS)}] ${clip(question, MAX_TEXT_CHARS)} → ${shown}`;
+	return `user answered: [${clip(name, MAX_MESSAGE_CHARS)}] ${clip(question, MAX_MESSAGE_CHARS)} → ${shown}`;
 }
 
 /**
@@ -141,7 +184,7 @@ function askLines(details: unknown, form: AskForm | undefined): string[] {
 	const answers = record?.answers;
 	// No answers: the form had no named controls and was never shown.
 	if (form === undefined || record === undefined || !Array.isArray(answers) || answers.length === 0) return [];
-	const asked = `agent asked the user: ${clip(form.text, MAX_ASK_CHARS)}`;
+	const asked = `agent asked the user: ${clip(form.text, MAX_MESSAGE_CHARS)}`;
 	if (record.timedOut === true) {
 		return [asked, "context: the form timed out unanswered; its preselected values were submitted"];
 	}
@@ -149,26 +192,52 @@ function askLines(details: unknown, form: AskForm | undefined): string[] {
 	return [asked, ...answers.flatMap(item => answerLine(item, form, notes) ?? [])];
 }
 
+/** Keep lines newest first while each budget lasts, and say so when anything was left out. */
+function selectLines(lines: readonly Line[], truncatedWindow: boolean): string {
+	const kept: string[] = [];
+	let messages = MAX_MESSAGES_TOTAL;
+	let outputs = MAX_OUTPUTS_TOTAL;
+	let omitted = truncatedWindow;
+	for (let index = lines.length - 1; index >= 0; index--) {
+		const line = lines[index]!;
+		const cost = line.text.length + 1;
+		if (line.output ? cost > outputs : cost > messages) {
+			omitted = true;
+			// Once a message is dropped, older ones stay out too, so no gap hides between kept ones.
+			if (!line.output) messages = 0;
+			continue;
+		}
+		if (line.output) outputs -= cost;
+		else messages -= cost;
+		kept.push(line.text);
+	}
+	if (kept.length > 0 && omitted) kept.push(OMITTED);
+	return kept.reverse().join("\n");
+}
+
 /**
- * Render the tail of the session as `source: text` lines. Entries older than
- * the window are dropped; if that drops everything, the function keeps
- * shrinking until at least the most recent entry fits.
+ * Render the tail of the session as `source: text` lines for the judge.
  *
- * Tool output stays out, except an `ask` result: it is the user's own answer,
- * rendered as the form's text and a `user answered:` line per field. A call this
- * plugin blocked gets a `context:` line at its tool result, built from the
- * plugin's own block entry rather than the result text, so command output
- * cannot pose as a block. Whitespace is collapsed inside every line, so no
- * text can start a line of its own and pose as a different source.
+ * A call this plugin blocked gets a `context:` line at its tool result, built
+ * from the plugin's own block entry rather than the result text, so command
+ * output cannot pose as a block. An approval from `/execpolicy approve` holds
+ * for one retry: once a later call of that command has a result, it is gone.
+ * Whitespace is collapsed inside every line, so no text can start a line of
+ * its own and pose as a different source.
  */
 export function renderTranscript(entries: readonly SessionEntry[]): string {
-	const lines: string[] = [];
+	const lines: Line[] = [];
 	const askCalls = new Map<string, AskForm>();
 	/** Rendered block lines by tool call id, waiting for that call's result. */
 	const blocks = new Map<string, string>();
+	/** `bash` commands by tool call id, to tell when an approval has been used. */
+	const commands = new Map<string, string>();
+	/** Approval lines not yet used, by the command they approve. */
+	const approvals = new Map<string, Line>();
+	const used = new Set<Line>();
 	for (const entry of entries.slice(-MAX_ENTRIES)) {
 		if (entry.type === "message") {
-			const message = entry.message as {
+			const record = entry.message as {
 				role?: string;
 				content?: unknown;
 				toolName?: string;
@@ -176,36 +245,93 @@ export function renderTranscript(entries: readonly SessionEntry[]): string {
 				details?: unknown;
 				isError?: boolean;
 			};
-			if (message.role === "user") {
-				const text = messageText(message.content);
-				if (text.length > 0) lines.push(`user: ${clip(text, MAX_TEXT_CHARS)}`);
-			} else if (message.role === "assistant") {
-				collectAskCalls(message.content, askCalls);
-				const text = assistantLine(message.content);
-				if (text.length > 0) lines.push(`agent: ${clip(text, MAX_TEXT_CHARS)}`);
-			} else if (message.role === "toolResult") {
-				const block = message.toolCallId === undefined ? undefined : blocks.get(message.toolCallId);
-				if (block !== undefined) lines.push(block);
-				else if (message.toolName === "ask" && message.isError !== true && message.toolCallId !== undefined) {
-					lines.push(...askLines(message.details, askCalls.get(message.toolCallId)));
+			if (record.role === "user") {
+				const text = messageText(record.content).trim();
+				if (text.length > 0) lines.push(message(`user: ${clip(text, MAX_MESSAGE_CHARS)}`));
+			} else if (record.role === "assistant") {
+				collectAskCalls(record.content, askCalls);
+				for (const block of Array.isArray(record.content) ? record.content : []) {
+					const call = asRecord(block);
+					const command = asString(asRecord(call?.arguments ?? call?.input)?.command);
+					if (call?.type === "toolCall" && call.name === "bash" && typeof call.id === "string" && command) {
+						commands.set(call.id, command);
+					}
+				}
+				lines.push(...assistantLines(record.content));
+			} else if (record.role === "toolResult") {
+				const id = record.toolCallId;
+				const command = id === undefined ? undefined : commands.get(id);
+				const approval = command === undefined ? undefined : approvals.get(command);
+				if (command !== undefined && approval !== undefined) {
+					used.add(approval);
+					approvals.delete(command);
+				}
+				const block = id === undefined ? undefined : blocks.get(id);
+				const asked =
+					record.toolName === "ask" && record.isError !== true && id !== undefined
+						? askLines(record.details, askCalls.get(id))
+						: [];
+				if (block !== undefined) lines.push(message(block));
+				else if (asked.length > 0) lines.push(...asked.map(message));
+				else {
+					const text = messageText(record.content).trim();
+					const kind = record.isError === true ? "error" : "result";
+					if (text.length > 0) {
+						lines.push({ text: `tool ${record.toolName ?? "unknown"} ${kind}: ${clip(text, MAX_OUTPUT_CHARS)}`, output: true });
+					}
 				}
 			}
 		} else if (entry.type === "custom" && entry.customType === BLOCK_ENTRY_TYPE) {
-			const block = asRecord(entry.data);
-			const toolCallId = asString(block?.toolCallId);
-			const command = asString(block?.command);
-			const reason = asString(block?.reason);
+			const data = asRecord(entry.data);
+			const toolCallId = asString(data?.toolCallId);
+			const command = asString(data?.command);
+			const reason = asString(data?.reason);
 			if (toolCallId === undefined || command === undefined || reason === undefined) continue;
-			const text = `execpolicy blocked ${JSON.stringify(clip(command, BASH_COMMAND_CHARS))}: ${reason}`;
-			blocks.set(toolCallId, `context: ${clip(text, MAX_TEXT_CHARS + BASH_COMMAND_CHARS)}`);
-		} else if (entry.type === "custom_message" && entry.customType !== "execpolicy-judge") {
-			const text = messageText(entry.content);
-			if (text.length > 0) lines.push(`context: ${clip(text, MAX_TEXT_CHARS)}`);
+			const text = `execpolicy blocked ${JSON.stringify(clip(command, MAX_CALL_CHARS))}: ${reason}`;
+			blocks.set(toolCallId, `context: ${clip(text, MAX_MESSAGE_CHARS)}`);
+		} else if (entry.type === "custom" && entry.customType === APPROVAL_ENTRY_TYPE) {
+			const command = asString(asRecord(entry.data)?.command);
+			if (command === undefined) continue;
+			const line = message(`user approved a denied command: ${JSON.stringify(clip(command, MAX_CALL_CHARS))}`);
+			lines.push(line);
+			approvals.set(command, line);
+		} else if (
+			entry.type === "custom_message" &&
+			entry.customType !== "execpolicy-judge" &&
+			entry.customType !== APPROVAL_NOTICE_TYPE
+		) {
+			const text = messageText(entry.content).trim();
+			if (text.length > 0) lines.push(message(`context: ${clip(text, MAX_MESSAGE_CHARS)}`));
 		}
 	}
-	let rendered = lines.join("\n");
-	if (rendered.length <= MAX_MESSAGE_CHARS) return rendered;
-	rendered = rendered.slice(rendered.length - MAX_MESSAGE_CHARS);
-	const firstBreak = rendered.indexOf("\n");
-	return firstBreak === -1 ? rendered : rendered.slice(firstBreak + 1);
+	return selectLines(
+		lines.filter(line => !used.has(line)),
+		entries.length > MAX_ENTRIES,
+	);
+}
+
+/**
+ * Commands the reviewer denied in this session that `/execpolicy approve` can
+ * offer, newest first: the latest denial of each command, unless it was
+ * already approved.
+ */
+export function recentReviewDenials(entries: readonly SessionEntry[]): BlockEntryData[] {
+	const approved = new Set<string>();
+	const commands = new Set<string>();
+	const denials: BlockEntryData[] = [];
+	for (let index = entries.length - 1; index >= 0 && denials.length < MAX_DENIALS; index--) {
+		const entry = entries[index]!;
+		if (entry.type !== "custom") continue;
+		const data = asRecord(entry.data);
+		const toolCallId = asString(data?.toolCallId);
+		const command = asString(data?.command);
+		if (toolCallId === undefined || command === undefined) continue;
+		if (entry.customType === APPROVAL_ENTRY_TYPE) approved.add(toolCallId);
+		else if (entry.customType === BLOCK_ENTRY_TYPE && data?.review === true) {
+			if (approved.has(toolCallId) || commands.has(command)) continue;
+			commands.add(command);
+			denials.push({ toolCallId, command, reason: asString(data.reason) ?? "", review: true });
+		}
+	}
+	return denials;
 }
