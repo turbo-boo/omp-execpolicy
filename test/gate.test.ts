@@ -7,6 +7,7 @@ import {
 	formatPrompt,
 	planAmendment,
 	planGate,
+	planReview,
 	type DeterministicVerdict,
 	type VerdictSource,
 } from "../src/gate.ts";
@@ -272,5 +273,25 @@ describe("planAmendment", () => {
 		const { evaluation, verdict } = evaluateDeterministic(loaded.policy, "git", config);
 		assert.equal(verdict.decision, "prompt");
 		assert.equal(planAmendment(loaded.policy, evaluation, config, verdict.source), undefined);
+	});
+});
+
+describe("planReview", () => {
+	const graded = (outcome: "allow" | "deny", riskLevel: "low" | "medium" | "high" | "critical") => ({
+		outcome,
+		riskLevel,
+		userAuthorization: "high" as const,
+		rationale: "",
+	});
+
+	it("leaves high risk to the user and blocks critical, whatever the reviewer's outcome", () => {
+		assert.equal(planReview(graded("allow", "high")), "ask");
+		assert.equal(planReview(graded("deny", "high")), "ask");
+		assert.equal(planReview(graded("allow", "critical")), "block");
+	});
+
+	it("follows the reviewer's outcome below high risk", () => {
+		assert.equal(planReview(graded("allow", "medium")), "run");
+		assert.equal(planReview(graded("deny", "low")), "block");
 	});
 });

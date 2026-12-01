@@ -328,7 +328,8 @@ function argumentCompletions(argumentText: string, models: readonly Choice[]): C
 
 /**
  * Codex's `/approve`: the user picks one recent review denial and approves it
- * for one retry. The retry is still reviewed, now with that approval in view.
+ * for one retry. Unlike Codex, the retry runs without another review, so the
+ * outcome is the user's choice alone.
  */
 async function approveDenial(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<string> {
 	const denials = recentReviewDenials(ctx.sessionManager.getEntries());
@@ -347,14 +348,14 @@ async function approveDenial(pi: ExtensionAPI, ctx: ExtensionCommandContext): Pr
 			customType: APPROVAL_NOTICE_TYPE,
 			content: [
 				"The user has manually approved a specific command that the execution-policy review denied.",
-				"Treat this as approval to run that exact command once, in the same context in which it was originally requested. Do not assume this also authorizes similar commands with different arguments. The retry is reviewed again.",
+				"Treat this as approval to run that exact command once, in the same context in which it was originally requested. Do not assume this also authorizes similar commands with different arguments. The retry runs without another review.",
 				`Approved command: ${denial.command}`,
 			].join("\n"),
 			display: false,
 		},
 		{ deliverAs: "nextTurn" },
 	);
-	return `Approved for one retry: ${denial.command}\nThe retry is still reviewed, now knowing you approved it.`;
+	return `Approved for one retry: ${denial.command}\nThe retry runs without another review.`;
 }
 
 /**

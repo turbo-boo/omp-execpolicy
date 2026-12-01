@@ -4,6 +4,8 @@ import { buildJudgePrompt, JUDGE_SYSTEM_PROMPT } from "../src/prompt.ts";
 import {
 	APPROVAL_ENTRY_TYPE,
 	BLOCK_ENTRY_TYPE,
+	latestUserEvidence,
+	pendingApproval,
 	recentReviewDenials,
 	renderTranscript,
 } from "../src/transcript.ts";
@@ -344,5 +346,34 @@ describe("renderTranscript", () => {
 				"tool bash error: Blocked by execution-policy review.",
 			].join("\n"),
 		);
+	});
+});
+
+describe("review memory", () => {
+	it("keeps an approval pending until a retry of that command has a result", () => {
+		const command = "git push origin main";
+		const approved = [
+			bashCall("call-1", command, 0),
+			bashResult("call-1", "Blocked by execution-policy review.", 1, true),
+			customEntry(APPROVAL_ENTRY_TYPE, { toolCallId: "call-1", command }, 2),
+		];
+		assert.equal(pendingApproval(approved, command), "c2");
+		assert.equal(pendingApproval(approved, "git push origin dev"), undefined);
+		const retrying = [...approved, bashCall("call-2", command, 3)];
+		assert.equal(pendingApproval(retrying, command), "c2");
+		assert.equal(pendingApproval([...retrying, bashResult("call-2", "pushed", 4)], command), undefined);
+	});
+
+	it("names the newest entry that can carry the user's authorization", () => {
+		const entries = [
+			messageEntry("user", "push it", 0),
+			bashCall("call-1", "git push", 1),
+			bashResult("call-1", "denied", 2, true),
+			messageEntry("assistant", [{ type: "text", text: "Blocked." }], 3),
+		];
+		assert.equal(latestUserEvidence(entries), "e0");
+		assert.equal(latestUserEvidence([...entries, askResult("call-2", "User answers:", {}, 4)]), "e4");
+		const approval = customEntry(APPROVAL_ENTRY_TYPE, { toolCallId: "call-1", command: "git push" }, 5);
+		assert.equal(latestUserEvidence([...entries, approval]), "c5");
 	});
 });

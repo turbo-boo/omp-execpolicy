@@ -6,8 +6,9 @@
  *   3. segments no rule matched → dangerous-command heuristics
  *   4. nothing decided → the `unmatched` setting
  *
- * {@link planGate} then decides who acts on the verdict. Pure functions only;
- * the caller owns the UI, the reviewer call, and rule amendments.
+ * {@link planGate} then decides who acts on the verdict, and {@link planReview}
+ * what a reviewer's verdict leads to. Pure functions only; the caller owns the
+ * UI, the reviewer call, and rule amendments.
  */
 
 import { dangerousCommandMatch, describeDangerousMatch } from "./dangerous.ts";
@@ -15,6 +16,7 @@ import type { Decision } from "./decision.ts";
 import type { Evaluation, HeuristicsFallback, Policy, RuleMatch } from "./policy.ts";
 import type { PluginSettings } from "./settings.ts";
 import { isToolCommandLine } from "./tool-commands.ts";
+import type { JudgeVerdict } from "./verdict.ts";
 
 export type VerdictSource = "rule" | "heuristics" | "tool-commands" | "unmatched" | "judge" | "none";
 
@@ -257,6 +259,19 @@ export function planGate(verdict: DeterministicVerdict, settings: PluginSettings
 	if (settings.judge) return "review";
 	// No verdict at all leaves the command to omp's own approval gate.
 	return verdict.decision === "prompt" ? "ask" : "pass";
+}
+
+export type ReviewStep = "run" | "ask" | "block";
+
+/**
+ * What a review leads to, fixed by code rather than by the reviewer's own
+ * `outcome`: `critical` is blocked, `high` goes to the user, so only the user
+ * can authorize it, and `low`/`medium` run unless most reviews denied them.
+ */
+export function planReview(verdict: JudgeVerdict): ReviewStep {
+	if (verdict.riskLevel === "critical") return "block";
+	if (verdict.riskLevel === "high") return "ask";
+	return verdict.outcome === "allow" ? "run" : "block";
 }
 
 export function formatBlockReason(verdict: DeterministicVerdict): string {

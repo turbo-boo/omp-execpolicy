@@ -16,6 +16,7 @@ import {
 	formatPrompt,
 	planAmendment,
 	planGate,
+	planReview,
 	type DeterministicVerdict,
 } from "./gate.ts";
 import { judgeCommand } from "./judge.ts";
@@ -26,7 +27,14 @@ import { registerExecpolicyCommand } from "./slash-command.ts";
 import type { EngineState } from "./state.ts";
 import { Engine } from "./store.ts";
 import { toolCommandNames } from "./tool-commands.ts";
-import { BLOCK_ENTRY_TYPE, renderTranscript, type BlockEntryData } from "./transcript.ts";
+import {
+	BLOCK_ENTRY_TYPE,
+	latestUserEvidence,
+	pendingApproval,
+	renderTranscript,
+	type BlockEntryData,
+} from "./transcript.ts";
+import type { JudgeVerdict } from "./verdict.ts";
 
 // Labels and order follow Codex's exec-approval dialog, with "the agent" in
 // place of "Codex". The cursor starts on the first option, as in Codex.
@@ -74,11 +82,22 @@ export default function execPolicyExtension(pi: ExtensionAPI): void {
 	const reviewDenials = new WeakSet<ToolCallEventResult>();
 	/** Review denials in a row in this turn; any other review outcome resets it. */
 	let consecutiveDenials = 0;
+	/**
+	 * Each command's last verdict, by command and reviewer setup, with the
+	 * newest user entry it was judged with. While no newer one arrives, the
+	 * command gets the same verdict again instead of a fresh, possibly
+	 * different, review.
+	 */
+	const reviewCache = new Map<string, { evidence: string | undefined; verdict: JudgeVerdict }>();
+	/** `/execpolicy approve` entries already spent on a retry. */
+	const usedApprovals = new Set<string>();
 
 	registerExecpolicyCommand(pi, cwd => engine.state(cwd));
 
 	pi.on("session_start", () => {
 		sessionApprovals.clear();
+		reviewCache.clear();
+		usedApprovals.clear();
 		consecutiveDenials = 0;
 		engine.invalidate();
 	});
@@ -193,46 +212,87 @@ export default function execPolicyExtension(pi: ExtensionAPI): void {
 			: block("The user declined this command.", verdict.reason);
 	}
 
-	/** Let the model reviewer answer in place of the user. */
+	/**
+	 * Let the model reviewer grade the command; {@link planReview} turns the
+	 * grade into what happens. A command the user approved with
+	 * `/execpolicy approve` runs once without review.
+	 */
 	async function review(call: PendingCall, verdict: DeterministicVerdict): Promise<Outcome> {
 		const { ctx, command, state } = call;
 		const { settings } = state;
-		const model = ctx.models.resolve(settings.judgeModel);
-		if (model === undefined) {
-			pi.logger.warn("execpolicy: judge model not resolved", { spec: settings.judgeModel });
-			return reviewUnavailable(call, verdict, `judge model ${settings.judgeModel} is not available`);
-		}
-
-		const sessionId = ctx.sessionManager.getSessionId();
-		const result = await judgeCommand(
-			{
-				command,
-				cwd: ctx.cwd,
-				transcript: renderTranscript(ctx.sessionManager.getEntries()),
-				...(state.judgePolicy === undefined ? {} : { policy: state.judgePolicy }),
-				signal: AbortSignal.timeout(settings.judgeTimeoutMs),
-			},
-			{ model, apiKey: ctx.modelRegistry.resolver(model, sessionId), sessionId, retries: settings.judgeRetries },
-		);
-		if (!result.ok) {
-			pi.logger.warn("execpolicy: review failed", { kind: result.kind, error: result.error });
-			consecutiveDenials = 0;
-			return reviewUnavailable(call, verdict, result.error);
-		}
-
-		const { outcome, riskLevel, userAuthorization, rationale } = result.verdict;
-		if (outcome === "allow") {
-			// Codex does not announce reviewer-approved commands either.
-			pi.logger.debug("execpolicy: review allowed command", { command, riskLevel, userAuthorization });
+		const entries = ctx.sessionManager.getEntries();
+		const approval = pendingApproval(entries, command);
+		if (approval !== undefined && !usedApprovals.has(approval)) {
+			usedApprovals.add(approval);
 			consecutiveDenials = 0;
 			return;
 		}
+
+		const key = JSON.stringify([ctx.cwd, command, settings.judgeModel, settings.judgeVotes, state.judgePolicy ?? null]);
+		const evidence = latestUserEvidence(entries);
+		const cached = reviewCache.get(key);
+		let judged: JudgeVerdict;
+		if (cached !== undefined && cached.evidence === evidence) {
+			judged = cached.verdict;
+		} else {
+			const model = ctx.models.resolve(settings.judgeModel);
+			if (model === undefined) {
+				pi.logger.warn("execpolicy: judge model not resolved", { spec: settings.judgeModel });
+				return reviewUnavailable(call, verdict, `judge model ${settings.judgeModel} is not available`);
+			}
+			const sessionId = ctx.sessionManager.getSessionId();
+			const result = await judgeCommand(
+				{
+					command,
+					cwd: ctx.cwd,
+					transcript: renderTranscript(entries),
+					...(state.judgePolicy === undefined ? {} : { policy: state.judgePolicy }),
+					signal: AbortSignal.timeout(settings.judgeTimeoutMs),
+				},
+				{
+					model,
+					apiKey: ctx.modelRegistry.resolver(model, sessionId),
+					sessionId,
+					retries: settings.judgeRetries,
+					votes: settings.judgeVotes,
+				},
+			);
+			if (!result.ok) {
+				pi.logger.warn("execpolicy: review failed", { kind: result.kind, error: result.error });
+				consecutiveDenials = 0;
+				return reviewUnavailable(call, verdict, result.error);
+			}
+			judged = result.verdict;
+			reviewCache.set(key, { evidence, verdict: judged });
+		}
+
+		const { riskLevel, userAuthorization, rationale } = judged;
+		switch (planReview(judged)) {
+			case "run":
+				// Codex does not announce reviewer-approved commands either.
+				pi.logger.debug("execpolicy: review allowed command", { command, riskLevel, userAuthorization });
+				consecutiveDenials = 0;
+				return;
+			case "ask":
+				consecutiveDenials = 0;
+				return askUser(call, {
+					...verdict,
+					decision: "prompt",
+					reason: [verdict.reason, `Review: high risk; user authorization: ${userAuthorization}.`, rationale]
+						.filter(Boolean)
+						.join("\n"),
+				});
+			case "block":
+				break;
+		}
 		consecutiveDenials += 1;
 		const stop = consecutiveDenials >= MAX_CONSECUTIVE_DENIALS;
+		const approvable = riskLevel !== "critical";
+		const hint = approvable ? " /execpolicy approve allows it once." : "";
 		ctx.ui.notify(
 			stop
-				? `execpolicy: ${consecutiveDenials} commands in a row were denied by review, so the turn is stopped. /execpolicy approve allows one of them once.`
-				: `execpolicy: review denied (${riskLevel} risk). /execpolicy approve allows it once.`,
+				? `execpolicy: ${consecutiveDenials} commands in a row were denied by review, so the turn is stopped.${hint}`
+				: `execpolicy: review denied (${riskLevel} risk).${hint}`,
 			"warning",
 		);
 		const denial = block(
@@ -241,7 +301,7 @@ export default function execPolicyExtension(pi: ExtensionAPI): void {
 			rationale.length > 0 ? `Reason: ${rationale}` : undefined,
 			REJECTION_INSTRUCTIONS,
 		);
-		reviewDenials.add(denial);
+		if (approvable) reviewDenials.add(denial);
 		if (stop) {
 			consecutiveDenials = 0;
 			ctx.abort();

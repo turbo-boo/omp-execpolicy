@@ -34,7 +34,7 @@ export interface BlockEntryData {
 	toolCallId: string;
 	command: string;
 	reason: string;
-	/** Set when the model reviewer denied the call, which `/execpolicy approve` can then override. */
+	/** Set when the reviewer denied the call below `critical` risk, so `/execpolicy approve` can override it. */
 	review?: boolean;
 }
 
@@ -90,6 +90,19 @@ function messageText(content: unknown): string {
 		if (record?.type === "text" && typeof record.text === "string") parts.push(record.text);
 	}
 	return parts.join("\n");
+}
+
+/** The `bash` calls in an assistant message, by tool call id. */
+function bashCalls(content: unknown): Array<{ id: string; command: string }> {
+	const calls: Array<{ id: string; command: string }> = [];
+	for (const block of Array.isArray(content) ? content : []) {
+		const call = asRecord(block);
+		const command = asString(asRecord(call?.arguments ?? call?.input)?.command);
+		if (call?.type === "toolCall" && call.name === "bash" && typeof call.id === "string" && command) {
+			calls.push({ id: call.id, command });
+		}
+	}
+	return calls;
 }
 
 /** A tool call as the agent made it: a `bash` command, or the call's arguments. */
@@ -250,13 +263,7 @@ export function renderTranscript(entries: readonly SessionEntry[]): string {
 				if (text.length > 0) lines.push(message(`user: ${clip(text, MAX_MESSAGE_CHARS)}`));
 			} else if (record.role === "assistant") {
 				collectAskCalls(record.content, askCalls);
-				for (const block of Array.isArray(record.content) ? record.content : []) {
-					const call = asRecord(block);
-					const command = asString(asRecord(call?.arguments ?? call?.input)?.command);
-					if (call?.type === "toolCall" && call.name === "bash" && typeof call.id === "string" && command) {
-						commands.set(call.id, command);
-					}
-				}
+				for (const call of bashCalls(record.content)) commands.set(call.id, call.command);
 				lines.push(...assistantLines(record.content));
 			} else if (record.role === "toolResult") {
 				const id = record.toolCallId;
@@ -334,4 +341,41 @@ export function recentReviewDenials(entries: readonly SessionEntry[]): BlockEntr
 		}
 	}
 	return denials;
+}
+
+/**
+ * Id of the `/execpolicy approve` entry for `command` that no retry has used:
+ * no call of `command` made after it has a result yet.
+ */
+export function pendingApproval(entries: readonly SessionEntry[], command: string): string | undefined {
+	let pending: string | undefined;
+	const retries = new Set<string>();
+	for (const entry of entries) {
+		if (entry.type === "custom" && entry.customType === APPROVAL_ENTRY_TYPE) {
+			if (asString(asRecord(entry.data)?.command) === command) pending = entry.id;
+		} else if (pending !== undefined && entry.type === "message") {
+			const record = entry.message as { role?: string; content?: unknown; toolCallId?: string };
+			if (record.role === "assistant") {
+				for (const call of bashCalls(record.content)) if (call.command === command) retries.add(call.id);
+			} else if (record.role === "toolResult" && record.toolCallId !== undefined && retries.has(record.toolCallId)) {
+				pending = undefined;
+			}
+		}
+	}
+	return pending;
+}
+
+/**
+ * Id of the newest entry that can carry the user's authorization: a user
+ * message, an `ask` result, or an `/execpolicy approve` entry.
+ */
+export function latestUserEvidence(entries: readonly SessionEntry[]): string | undefined {
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index]!;
+		if (entry.type === "custom" && entry.customType === APPROVAL_ENTRY_TYPE) return entry.id;
+		if (entry.type !== "message") continue;
+		const record = entry.message as { role?: string; toolName?: string };
+		if (record.role === "user" || (record.role === "toolResult" && record.toolName === "ask")) return entry.id;
+	}
+	return undefined;
 }
