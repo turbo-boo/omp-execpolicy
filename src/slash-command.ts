@@ -360,11 +360,29 @@ async function approveDenial(pi: ExtensionAPI, ctx: ExtensionCommandContext): Pr
 
 /**
  * Show `output` above the editor. The TUI cuts string-array widgets at ten
- * lines, so it gets a text component instead; other modes accept only arrays.
+ * lines, so it gets a factory that draws the whole text instead; other modes
+ * accept only arrays.
  */
 function showOutput(pi: ExtensionAPI, ctx: ExtensionCommandContext, output: string): void {
-	const content = ctx.mode === "tui" ? () => new pi.pi.Text(output, 1, 0) : output.split("\n");
+	const content = ctx.mode === "tui" ? fullText(pi, output) : output.split("\n");
 	ctx.ui.setWidget(OUTPUT_WIDGET, content, { placement: "aboveEditor" });
+}
+
+type WidgetContent = Parameters<ExtensionCommandContext["ui"]["setWidget"]>[1];
+
+/**
+ * A widget factory drawing `output` wrapped and uncut. omp 18 needs its `Text`
+ * component; omp 19 removed it and draws a string the factory returns as
+ * wrapped text.
+ */
+function fullText(pi: ExtensionAPI, output: string): WidgetContent {
+	const harness = pi.pi;
+	if ("Text" in harness && typeof harness.Text === "function") {
+		const { Text } = harness;
+		return () => new Text(output, 1, 0);
+	}
+	// The dev types (omp 18) predate factories that return pi-tui nodes.
+	return (() => output) as unknown as WidgetContent;
 }
 
 export function registerExecpolicyCommand(pi: ExtensionAPI, loadState: LoadState): void {
